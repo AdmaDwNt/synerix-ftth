@@ -2,10 +2,8 @@
 
 import { useState } from "react";
 import { DismantleTask, DismantleStatus } from "@/lib/types/dismantle";
-import { createClient } from "@/lib/supabase/client";
 import BillingnesiaAutofillBanner from "@/components/ui/BillingnesiaAutofillBanner";
 import { BillingnesiaScrapedData } from "@/lib/scraper/billingnesiaScraper";
-import { syncDismantleToWorkLogs } from "@/lib/services/dismantleWorkLogSync";
 import {
     Plus,
     X,
@@ -46,8 +44,6 @@ export default function AddDismantleModal({
     onClose,
     onSuccess,
 }: AddDismantleModalProps) {
-    const supabase = createClient();
-
     // Active Internal Tab
     const [activeTab, setActiveTab] = useState<TabKey>("pribadi");
 
@@ -226,21 +222,18 @@ export default function AddDismantleModal({
                 updated_at: new Date().toISOString(),
             };
 
-            const { error } = await supabase.from("dismantle_tasks").insert([payload]);
+            const res = await fetch("/api/dismantles", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+            });
+            const json = await res.json();
 
-            if (error) {
-                console.error("Gagal simpan ke Supabase:", error);
-                throw new Error(error.message);
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || "Gagal menyimpan tugas dismantle.");
             }
 
-            // SINKRONISASI OTOMATIS KE DAFTAR PEKERJAAN (WORK LOGS):
-            // "di bagian dismantle jika sudah scraping dan sudah ada progresnya juga otomatis masuk ke daftar pekerjaan
-            //  kalau belum ada progre ya ngga usah dimasukan ke pekerjaan dulu."
-            if (taskStatus !== "QUEUE") {
-                await syncDismantleToWorkLogs(payload as DismantleTask, supabase);
-            }
-
-            onSuccess(payload as DismantleTask);
+            onSuccess((json.data as DismantleTask) || (payload as DismantleTask));
             onClose();
 
             // Reset form

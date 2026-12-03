@@ -3,17 +3,14 @@
  * MODUL       : Autentikasi Pengguna (UI)
  * FILE        : src/app/login/page.tsx
  * DESKRIPSI   : Halaman login modern Synerix-FTTH selaras dengan Asterix Clean Light Theme.
- *               Dilengkapi Progressive Lockout (1-5 Menit), CAPTCHA Tantangan & 
- *               Verifikasi 2FA OTP, serta perlindungan Anti-Enumeration.
+ *               Dilengkapi Progressive Lockout, Server-Side CAPTCHA Challenge,
+ *               dan verifikasi 2FA TOTP Authenticator.
  * ============================================================================
  */
 
 "use client";
 
-// ----------------------------------------------------------------------------
-// BAGIAN 1: IMPORT & DEPENDENCIES
-// ----------------------------------------------------------------------------
-import { useState, useEffect, useTransition, Suspense } from "react";
+import { useState, useEffect, useTransition, Suspense, useCallback } from "react";
 import Image from "next/image";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
@@ -32,16 +29,14 @@ import {
     RefreshCw,
 } from "lucide-react";
 
-// ----------------------------------------------------------------------------
-// BAGIAN 2: DEFINISI TIPE & INTERFACE (TYPESCRIPT CONTRACT)
-// ----------------------------------------------------------------------------
 interface LoginResponse {
     success: boolean;
     error?: string;
-    locked?: boolean;
-    remainingLockoutSeconds?: number;
+    lockedOut?: boolean;
+    rateLimited?: boolean;
+    remainingSeconds?: number;
     requiresCaptcha?: boolean;
-    requires2fa?: boolean;
+    requires2faChallenge?: boolean;
     user?: {
         id: string;
         username: string;
@@ -51,9 +46,6 @@ interface LoginResponse {
     };
 }
 
-// ----------------------------------------------------------------------------
-// BAGIAN 3: KONSTANTA & KONFIGURASI
-// ----------------------------------------------------------------------------
 const AUTH_STEPS = [
     "Menghubungkan ke server Billingnesia...",
     "Memverifikasi kredensial akun...",
@@ -61,45 +53,51 @@ const AUTH_STEPS = [
     "Berhasil! Mengalihkan ke sistem...",
 ];
 
-// ----------------------------------------------------------------------------
-// BAGIAN 4: LOGIKA UTAMA (CORE COMPONENT & STATE)
-// ----------------------------------------------------------------------------
 function LoginFormContent() {
     const router = useRouter();
     const searchParams = useSearchParams();
-    const destination = searchParams.get("from") || "/work-logs";
+    const rawFrom = searchParams.get("from") || "/work-logs";
+    const destination = rawFrom.startsWith("/") && !rawFrom.startsWith("//") ? rawFrom : "/work-logs";
 
-    // Form State
     const [username, setUsername] = useState("");
     const [password, setPassword] = useState("");
     const [showPassword, setShowPassword] = useState(false);
 
-    // Security Verification State
+    // Server-Side CAPTCHA State
     const [requiresCaptcha, setRequiresCaptcha] = useState(false);
-    const [captchaChallenge, setCaptchaChallenge] = useState({ numA: 7, numB: 5 });
+    const [captchaChallengeId, setCaptchaChallengeId] = useState("");
+    const [captchaQuestion, setCaptchaQuestion] = useState("");
     const [captchaInput, setCaptchaInput] = useState("");
+    const [loadingCaptcha, setLoadingCaptcha] = useState(false);
+
+    // 2FA TOTP State (hanya jika akun telah mengaktifkan 2FA Authenticator)
     const [requires2fa, setRequires2fa] = useState(false);
     const [otpCode, setOtpCode] = useState("");
 
-    // Lockout State
     const [lockoutSeconds, setLockoutSeconds] = useState(0);
-
-    // Status & Feedback State
     const [isLoading, setIsLoading] = useState(false);
     const [authStepIndex, setAuthStepIndex] = useState(0);
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
     const [isSuccess, setIsSuccess] = useState(false);
     const [, startTransition] = useTransition();
 
-    // Generate Captcha Challenge
-    const generateNewCaptcha = () => {
-        const numA = Math.floor(Math.random() * 9) + 1;
-        const numB = Math.floor(Math.random() * 9) + 1;
-        setCaptchaChallenge({ numA, numB });
+    const loadServerCaptcha = useCallback(async () => {
+        setLoadingCaptcha(true);
         setCaptchaInput("");
-    };
+        try {
+            const res = await fetch("/api/auth/captcha", { cache: "no-store" });
+            const json = await res.json();
+            if (json.success && json.challengeId) {
+                setCaptchaChallengeId(json.challengeId);
+                setCaptchaQuestion(json.question);
+            }
+        } catch {
+            setErrorMessage("Gagal memuat tantangan CAPTCHA dari server.");
+        } finally {
+            setLoadingCaptcha(false);
+        }
+    }, []);
 
-    // Countdown Lockout Timer
     useEffect(() => {
         if (lockoutSeconds <= 0) return;
         const timer = setInterval(() => {
@@ -114,9 +112,6 @@ function LoginFormContent() {
         return () => clearInterval(timer);
     }, [lockoutSeconds]);
 
-    /**
-     * Handler submit form login
-     */
     const handleLoginSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
         setErrorMessage(null);
@@ -134,26 +129,19 @@ function LoginFormContent() {
             return;
         }
 
-        // Validate local captcha if active
-        if (requiresCaptcha) {
-            const expected = captchaChallenge.numA + captchaChallenge.numB;
-            if (parseInt(captchaInput, 10) !== expected) {
-                setErrorMessage("Jawaban verifikasi keamanan (CAPTCHA) tidak tepat.");
-                generateNewCaptcha();
-                return;
-            }
+        if (requiresCaptcha && (!captchaChallengeId || !captchaInput.trim())) {
+            setErrorMessage("Silakan lengkapi jawaban verifikasi CAPTCHA.");
+            return;
         }
 
-        // Validate 2FA OTP if required
-        if (requires2fa && !otpCode.trim()) {
-            setErrorMessage("Masukkan 6 digit kode OTP 2FA Anda.");
+        if (requires2fa && !/^\d{6}$/.test(otpCode.trim())) {
+            setErrorMessage("Masukkan 6 digit kode TOTP Authenticator Anda.");
             return;
         }
 
         setIsLoading(true);
         setAuthStepIndex(0);
 
-        // Simulasi progres feedback step untuk responsivitas visual
         const timer1 = setTimeout(() => setAuthStepIndex(1), 500);
         const timer2 = setTimeout(() => setAuthStepIndex(2), 1200);
 
@@ -164,8 +152,9 @@ function LoginFormContent() {
                 body: JSON.stringify({
                     username: cleanUsername,
                     password: cleanPassword,
-                    captchaToken: requiresCaptcha ? `passed_${captchaInput}` : undefined,
-                    otpToken: requires2fa ? otpCode.trim() : undefined,
+                    captchaChallengeId: requiresCaptcha ? captchaChallengeId : undefined,
+                    captchaAnswer: requiresCaptcha ? captchaInput.trim() : undefined,
+                    twoFactorOtp: requires2fa ? otpCode.trim() : undefined,
                 }),
             });
 
@@ -175,29 +164,25 @@ function LoginFormContent() {
             const json: LoginResponse = await res.json();
 
             if (!res.ok || !json.success) {
-                // Check if account locked
-                if (json.locked && json.remainingLockoutSeconds) {
-                    setLockoutSeconds(json.remainingLockoutSeconds);
+                if ((json.lockedOut || json.rateLimited) && json.remainingSeconds) {
+                    setLockoutSeconds(json.remainingSeconds);
                 }
 
-                // Check security challenges triggered (attempt >= 3)
                 if (json.requiresCaptcha) {
                     setRequiresCaptcha(true);
-                    generateNewCaptcha();
+                    await loadServerCaptcha();
                 }
-                if (json.requires2fa) {
+
+                if (json.requires2faChallenge) {
                     setRequires2fa(true);
                 }
 
-                // Uniform anti-enumeration error
                 throw new Error(json.error || "Email atau password salah.");
             }
 
-            // Login Sukses
             setAuthStepIndex(3);
             setIsSuccess(true);
 
-            // Beri jeda animasi sukses sejenak lalu arahkan ke halaman tujuan
             setTimeout(() => {
                 startTransition(() => {
                     router.push(destination);
@@ -221,15 +206,8 @@ function LoginFormContent() {
 
     return (
         <div className="min-h-screen w-full flex items-center justify-center p-4 sm:p-6 lg:p-8 bg-[#F8FAFC] text-slate-900 relative overflow-hidden select-none">
-            {/* Ambient Soft Glow Background Elements */}
-            <div className="absolute top-0 left-1/4 w-[500px] h-[500px] bg-teal-500/5 rounded-full blur-3xl pointer-events-none" />
-            <div className="absolute bottom-0 right-1/4 w-[500px] h-[500px] bg-emerald-500/5 rounded-full blur-3xl pointer-events-none" />
-            <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[700px] h-[700px] bg-cyan-500/5 rounded-full blur-3xl pointer-events-none" />
-
             <div className="w-full max-w-md relative z-10">
-                {/* HEADER LOGO PARTNER & BRANDING */}
                 <div className="flex flex-col items-center text-center mb-6">
-                    {/* Synerix Product Logo */}
                     <div className="mb-4 px-6 py-3 rounded-2xl bg-gradient-to-br from-slate-800 via-slate-900 to-slate-950 shadow-lg shadow-slate-900/20 border border-slate-700/50">
                         <Image
                             src="/images/logo-synerix.png"
@@ -241,30 +219,27 @@ function LoginFormContent() {
                         />
                     </div>
 
-                    {/* Badge Slogan */}
                     <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-teal-50 border border-teal-200/80 text-teal-800 text-xs font-semibold tracking-wide mb-2">
                         <Server className="w-3.5 h-3.5 text-teal-600" />
-                        <span>FTTH Field Operations & NOC Console</span>
+                        <span>FTTH Field Operations &amp; NOC Console</span>
                     </div>
 
                     <h1 className="text-xl sm:text-2xl font-black text-slate-800 tracking-tight">
                         Masuk ke Sesi Kerja
                     </h1>
                     <p className="text-xs sm:text-sm text-slate-500 mt-1 max-w-xs">
-                        Gunakan akun Billingnesia resmi untuk sinkronisasi otomatis tiket & jadwal.
+                        Gunakan akun Billingnesia resmi untuk sinkronisasi otomatis tiket &amp; jadwal.
                     </p>
                 </div>
 
-                {/* CARD UTAMA LOGIN */}
                 <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xl shadow-slate-200/50 p-6 sm:p-8 backdrop-blur-md">
-                    {/* Lockout Warning Banner */}
                     {lockoutSeconds > 0 && (
-                        <div className="mb-5 p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-start gap-2.5 animate-in fade-in">
+                        <div className="mb-5 p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-start gap-2.5">
                             <ShieldAlert className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
                             <div>
                                 <p className="font-bold">Keamanan Akun Terkunci Sementara</p>
                                 <p className="text-[11px] text-rose-700 mt-0.5">
-                                    Terlalu banyak percobaan gagal. Tombol masuk dinonaktifkan selama:{" "}
+                                    Terlalu banyak percobaan gagal. Silakan tunggu:{" "}
                                     <span className="font-mono font-bold text-rose-900 text-sm">
                                         {formatLockoutTime(lockoutSeconds)}
                                     </span>
@@ -273,9 +248,8 @@ function LoginFormContent() {
                         </div>
                     )}
 
-                    {/* Error Banner */}
                     {errorMessage && lockoutSeconds === 0 && (
-                        <div className="mb-5 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-2.5 animate-in fade-in">
+                        <div className="mb-5 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-2.5">
                             <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                             <div className="leading-relaxed">
                                 <span className="font-bold">Akses Ditolak: </span>
@@ -284,17 +258,14 @@ function LoginFormContent() {
                         </div>
                     )}
 
-                    {/* Progress Step Indicator saat Loading */}
                     {isLoading && (
-                        <div className="mb-5 p-3.5 rounded-xl bg-teal-50 border border-teal-200/80 text-teal-900 text-xs flex items-center gap-3 animate-in fade-in">
+                        <div className="mb-5 p-3.5 rounded-xl bg-teal-50 border border-teal-200/80 text-teal-900 text-xs flex items-center gap-3">
                             <Loader2 className="w-4 h-4 text-teal-600 animate-spin shrink-0" />
                             <span className="font-medium">{AUTH_STEPS[authStepIndex]}</span>
                         </div>
                     )}
 
-                    {/* Form Input */}
                     <form onSubmit={handleLoginSubmit} className="space-y-4">
-                        {/* Input Username */}
                         <div>
                             <label className="block text-xs font-bold text-slate-700 mb-1.5 uppercase tracking-wider">
                                 Username Billingnesia
@@ -307,7 +278,7 @@ function LoginFormContent() {
                                     type="text"
                                     value={username}
                                     onChange={(e) => setUsername(e.target.value)}
-                                    placeholder="Contoh: teknisi_01 atau email"
+                                    placeholder="Contoh: teknisi_01"
                                     disabled={isLoading || isSuccess || lockoutSeconds > 0}
                                     className="w-full pl-10 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-medium text-slate-900 placeholder-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-600 transition-all disabled:opacity-50"
                                     required
@@ -316,13 +287,10 @@ function LoginFormContent() {
                             </div>
                         </div>
 
-                        {/* Input Password */}
                         <div>
-                            <div className="flex items-center justify-between mb-1.5">
-                                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
-                                    Password
-                                </label>
-                            </div>
+                            <label className="block text-xs font-bold text-slate-700 mb-1.5 uppercase tracking-wider">
+                                Password
+                            </label>
                             <div className="relative">
                                 <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
                                     <Lock className="h-4 w-4" />
@@ -348,9 +316,8 @@ function LoginFormContent() {
                             </div>
                         </div>
 
-                        {/* Dynamic Security Verification: CAPTCHA (Attempt >= 3) */}
                         {requiresCaptcha && (
-                            <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2 animate-in fade-in">
+                            <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2">
                                 <div className="flex items-center justify-between text-xs font-bold text-amber-900">
                                     <span className="flex items-center gap-1.5">
                                         <ShieldCheck className="w-4 h-4 text-amber-700" />
@@ -358,15 +325,16 @@ function LoginFormContent() {
                                     </span>
                                     <button
                                         type="button"
-                                        onClick={generateNewCaptcha}
+                                        onClick={loadServerCaptcha}
+                                        disabled={loadingCaptcha}
                                         className="text-amber-700 hover:text-amber-900 inline-flex items-center gap-1 text-[11px]"
                                     >
-                                        <RefreshCw className="w-3 h-3" /> Ganti
+                                        <RefreshCw className={`w-3 h-3 ${loadingCaptcha ? "animate-spin" : ""}`} /> Ganti
                                     </button>
                                 </div>
                                 <div className="flex items-center gap-3">
-                                    <div className="px-3 py-1.5 bg-white border border-amber-300 rounded-lg font-mono font-black text-amber-900 tracking-widest text-sm shadow-2xs select-none">
-                                        {captchaChallenge.numA} + {captchaChallenge.numB} = ?
+                                    <div className="px-3 py-1.5 bg-white border border-amber-300 rounded-lg font-mono font-black text-amber-900 tracking-widest text-sm shadow-2xs select-none shrink-0">
+                                        {loadingCaptcha ? "..." : captchaQuestion || "Memuat..."}
                                     </div>
                                     <input
                                         type="number"
@@ -381,19 +349,19 @@ function LoginFormContent() {
                             </div>
                         )}
 
-                        {/* Dynamic Security Verification: 2FA OTP */}
                         {requires2fa && (
-                            <div className="p-3.5 rounded-xl bg-teal-50/80 border border-teal-200 space-y-2 animate-in fade-in">
+                            <div className="p-3.5 rounded-xl bg-teal-50/80 border border-teal-200 space-y-2">
                                 <div className="flex items-center gap-1.5 text-xs font-bold text-teal-900">
                                     <KeyRound className="w-4 h-4 text-teal-700" />
-                                    Verifikasi 2FA OTP
+                                    Verifikasi 2FA Authenticator (TOTP)
                                 </div>
                                 <input
                                     type="text"
+                                    inputMode="numeric"
                                     maxLength={6}
                                     value={otpCode}
-                                    onChange={(e) => setOtpCode(e.target.value)}
-                                    placeholder="Masukkan 6 Digit OTP"
+                                    onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ""))}
+                                    placeholder="Masukkan 6 Digit Kode"
                                     disabled={isLoading || isSuccess || lockoutSeconds > 0}
                                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-center font-mono font-bold tracking-widest text-sm focus:outline-none focus:ring-2 focus:ring-teal-500"
                                     required
@@ -401,7 +369,6 @@ function LoginFormContent() {
                             </div>
                         )}
 
-                        {/* Submit Button */}
                         <button
                             type="submit"
                             disabled={isLoading || isSuccess || lockoutSeconds > 0}
@@ -437,33 +404,19 @@ function LoginFormContent() {
                         </button>
                     </form>
 
-                    {/* Keamanan & Kebijakan */}
                     <div className="mt-6 pt-5 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-400 font-medium">
                         <span className="flex items-center gap-1 text-slate-500">
                             <ShieldCheck className="w-3.5 h-3.5 text-teal-600" />
-                            Sesi Terisolasi & Anti-Intrusi
+                            Sesi Terisolasi &amp; Anti-Intrusi
                         </span>
                         <span>Synerix v2.0</span>
                     </div>
-                </div>
-
-                {/* Sub-Footer Bantuan */}
-                <div className="text-center mt-6">
-                    <p className="text-xs text-slate-400">
-                        Mengalami kendala akun? Hubungi{" "}
-                        <span className="text-teal-700 font-bold hover:underline cursor-pointer">
-                            Koordinator NOC & IT Support
-                        </span>
-                    </p>
                 </div>
             </div>
         </div>
     );
 }
 
-// ----------------------------------------------------------------------------
-// BAGIAN 5: DEFAULT EXPORT WITH SUSPENSE (NEXT.JS REQUIREMENT)
-// ----------------------------------------------------------------------------
 export default function LoginPage() {
     return (
         <Suspense

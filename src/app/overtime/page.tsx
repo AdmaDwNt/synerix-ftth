@@ -1,61 +1,42 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import {
   Clock,
   Plus,
   CheckCircle2,
   AlertCircle,
+  XCircle,
   FileText,
   DollarSign,
-  TrendingUp,
   X,
-  Send,
-  Wrench
+  Wrench,
+  RefreshCw,
 } from "lucide-react";
-import CustomSelect, { SelectOption } from "@/components/ui/CustomSelect";
+import SynerixNotify, { useNotify } from "@/components/ui/SynerixNotify";
 
 interface OvertimeLog {
   id: string;
-  ticketNumber: string;
-  overtimeDate: string;
-  startTime: string;
-  endTime: string;
-  totalHours: number;
-  workDescription: string;
-  incentiveEstimate: number; // Dalam Rupiah
+  user_id?: string | null;
+  created_by_username: string;
+  ticket_number: string;
+  overtime_date: string;
+  start_time: string;
+  end_time: string;
+  total_hours: number;
+  work_description: string;
+  incentive_estimate: number;
   status: "APPROVED" | "PENDING" | "REJECTED";
 }
 
-const INITIAL_OVERTIME_LOGS: OvertimeLog[] = [
-  {
-    id: "ot-1",
-    ticketNumber: "TKT202610465103",
-    overtimeDate: "2026-10-01",
-    startTime: "18:00 WIB",
-    endTime: "21:30 WIB",
-    totalHours: 3.5,
-    workDescription: "Perapian kabel tertindih pohon pisang di Wonorejo & penyambungan 12 core feeder",
-    incentiveEstimate: 105000,
-    status: "APPROVED",
-  },
-  {
-    id: "ot-2",
-    ticketNumber: "TKT202609918231",
-    overtimeDate: "2026-09-28",
-    startTime: "21:00 WIB",
-    endTime: "00:00 WIB",
-    totalHours: 3.0,
-    workDescription: "Emergency splicing backbone Digimaxs putus akibat penggalian saluran air Mojoroto",
-    incentiveEstimate: 90000,
-    status: "APPROVED",
-  },
-];
-
 export default function OvertimePage() {
-  const [logs, setLogs] = useState<OvertimeLog[]>(INITIAL_OVERTIME_LOGS);
+  const notify = useNotify();
+  const [logs, setLogs] = useState<OvertimeLog[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [currentUserRole, setCurrentUserRole] = useState<"superadmin" | "technician" | "viewer">("technician");
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
 
   // Form states
   const [ticketNumber, setTicketNumber] = useState("");
@@ -65,38 +46,115 @@ export default function OvertimePage() {
   const [totalHours, setTotalHours] = useState<number>(2);
   const [workDescription, setWorkDescription] = useState("");
 
+  useEffect(() => {
+    let active = true;
+    const fetchInitial = async () => {
+      try {
+        const [meRes, otRes] = await Promise.all([
+          fetch("/api/auth/me"),
+          fetch("/api/overtime"),
+        ]);
+        if (!active) return;
+
+        if (meRes.ok) {
+          const meJson = await meRes.json();
+          if (meJson?.user?.role) {
+            setCurrentUserRole(meJson.user.role);
+          }
+        }
+
+        const otJson = await otRes.json();
+        if (!active) return;
+
+        if (otRes.ok && otJson.success && Array.isArray(otJson.data)) {
+          setLogs(
+            otJson.data.map((row: Record<string, unknown>) => ({
+              id: String(row.id),
+              user_id: row.user_id ? String(row.user_id) : null,
+              created_by_username: String(row.created_by_username || "-"),
+              ticket_number: String(row.ticket_number || "LAINNYA"),
+              overtime_date: String(row.overtime_date || ""),
+              start_time: String(row.start_time || "18:00 WIB"),
+              end_time: String(row.end_time || "21:00 WIB"),
+              total_hours: Number(row.total_hours) || 0,
+              work_description: String(row.work_description || ""),
+              incentive_estimate: Number(row.incentive_estimate) || 0,
+              status:
+                row.status === "APPROVED" || row.status === "REJECTED"
+                  ? row.status
+                  : "PENDING",
+            }))
+          );
+        } else {
+          notify.toast("error", otJson.error || "Gagal memuat data lembur dari server.");
+        }
+      } catch (err: unknown) {
+        if (active) {
+          notify.toast("error", err instanceof Error ? err.message : "Gagal memuat data lembur.");
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+
+    fetchInitial();
+    return () => {
+      active = false;
+    };
+  }, [notify]);
+
   // Calculations
   const totalApprovedHours = logs
     .filter((l) => l.status === "APPROVED")
-    .reduce((sum, l) => sum + l.totalHours, 0);
+    .reduce((sum, l) => sum + l.total_hours, 0);
 
   const totalIncentive = logs
     .filter((l) => l.status === "APPROVED")
-    .reduce((sum, l) => sum + l.incentiveEstimate, 0);
+    .reduce((sum, l) => sum + l.incentive_estimate, 0);
 
-  const handleSubmitOvertime = (e: React.FormEvent) => {
+  const handleSubmitOvertime = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     if (!overtimeDate || !workDescription.trim()) {
-      alert("Tanggal dan uraian pekerjaan lembur wajib diisi.");
+      setFormError("Tanggal dan uraian pekerjaan lembur wajib diisi.");
       return;
     }
 
     setSubmitting(true);
-    setTimeout(() => {
-      const estimatedFee = Math.round(totalHours * 30000); // 30rb/jam
-      const newLog: OvertimeLog = {
-        id: crypto.randomUUID(),
-        ticketNumber: ticketNumber.trim() || "LAINNYA",
-        overtimeDate,
-        startTime: startTime || "18:00 WIB",
-        endTime: endTime || "21:00 WIB",
-        totalHours: totalHours || 2,
-        workDescription: workDescription.trim(),
-        incentiveEstimate: estimatedFee,
-        status: "PENDING",
+    try {
+      const res = await fetch("/api/overtime", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ticket_number: ticketNumber.trim() || "LAINNYA",
+          overtime_date: overtimeDate,
+          start_time: startTime || "18:00 WIB",
+          end_time: endTime || "21:00 WIB",
+          total_hours: totalHours || 2,
+          work_description: workDescription.trim(),
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success || !json.data) {
+        setFormError(json.error || "Gagal menyimpan pengajuan lembur.");
+        return;
+      }
+
+      const saved: OvertimeLog = {
+        id: String(json.data.id),
+        user_id: json.data.user_id ? String(json.data.user_id) : null,
+        created_by_username: String(json.data.created_by_username || "-"),
+        ticket_number: String(json.data.ticket_number || "LAINNYA"),
+        overtime_date: String(json.data.overtime_date || ""),
+        start_time: String(json.data.start_time || "18:00 WIB"),
+        end_time: String(json.data.end_time || "21:00 WIB"),
+        total_hours: Number(json.data.total_hours) || 0,
+        work_description: String(json.data.work_description || ""),
+        incentive_estimate: Number(json.data.incentive_estimate) || 0,
+        status: json.data.status || "PENDING",
       };
 
-      setLogs([newLog, ...logs]);
+      setLogs((prev) => [saved, ...prev]);
       setIsModalOpen(false);
       setTicketNumber("");
       setOvertimeDate("");
@@ -104,12 +162,36 @@ export default function OvertimePage() {
       setEndTime("");
       setTotalHours(2);
       setWorkDescription("");
+      notify.snackbar("success", "Pengajuan lembur berhasil disimpan ke database.");
+    } catch (err: unknown) {
+      setFormError(err instanceof Error ? err.message : "Gagal menyimpan pengajuan lembur.");
+    } finally {
       setSubmitting(false);
-    }, 400);
+    }
+  };
+
+  const handleReviewStatus = async (id: string, nextStatus: "APPROVED" | "REJECTED") => {
+    try {
+      const res = await fetch(`/api/overtime/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        notify.toast("error", json.error || "Gagal memperbarui status lembur.");
+        return;
+      }
+      setLogs((prev) => prev.map((l) => (l.id === id ? { ...l, status: nextStatus } : l)));
+      notify.snackbar("success", `Status lembur diperbarui menjadi ${nextStatus}.`);
+    } catch (err: unknown) {
+      notify.toast("error", err instanceof Error ? err.message : "Gagal memproses persetujuan.");
+    }
   };
 
   return (
     <div className="w-full px-4 sm:px-6 lg:px-8 py-5 space-y-6">
+      <SynerixNotify items={notify.items} onDismiss={notify.dismiss} />
 
       {/* Header Banner */}
       <div className="p-5 sm:p-6 rounded-2xl bg-white border border-synerix-border shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
@@ -125,7 +207,10 @@ export default function OvertimePage() {
 
         <button
           type="button"
-          onClick={() => setIsModalOpen(true)}
+          onClick={() => {
+            setFormError(null);
+            setIsModalOpen(true);
+          }}
           className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold shadow-xs transition-all active:scale-95 shrink-0 self-start md:self-auto"
         >
           <Plus className="h-4 w-4" />
@@ -139,7 +224,7 @@ export default function OvertimePage() {
         <div className="p-4 rounded-2xl bg-gradient-to-br from-slate-900 to-teal-950 text-white shadow-sm flex items-center justify-between">
           <div>
             <div className="text-[11px] font-semibold text-teal-300 uppercase tracking-wider">Jam Lembur Disetujui</div>
-            <div className="text-2xl font-black mt-0.5">{totalApprovedHours} <span className="text-xs font-normal text-slate-300">Jam (Bulan Ini)</span></div>
+            <div className="text-2xl font-black mt-0.5">{totalApprovedHours} <span className="text-xs font-normal text-slate-300">Jam</span></div>
             <div className="text-[10px] text-slate-300 mt-1">Standar insentif emergency FTTH</div>
           </div>
           <div className="h-10 w-10 rounded-xl bg-teal-500/20 border border-teal-400/30 flex items-center justify-center text-teal-300">
@@ -192,63 +277,101 @@ export default function OvertimePage() {
         </div>
 
         <div className="overflow-x-auto no-scrollbar">
-          <table className="w-full text-left text-xs border-collapse">
-            <thead>
-              <tr className="border-b border-slate-200 bg-slate-50 text-slate-700 font-bold uppercase tracking-wider text-[11px]">
-                <th className="py-3 px-3">Tanggal</th>
-                <th className="py-3 px-3">No. Tiket</th>
-                <th className="py-3 px-3">Jam Lembur</th>
-                <th className="py-3 px-3">Total Jam</th>
-                <th className="py-3 px-3">Uraian Pekerjaan Emergency</th>
-                <th className="py-3 px-3">Insentif</th>
-                <th className="py-3 px-3 text-right">Status</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 font-medium">
-              {logs.map((log) => (
-                <tr key={log.id} className="hover:bg-slate-50/80 transition-colors">
-                  <td className="py-3 px-3 font-semibold text-slate-900 whitespace-nowrap">
-                    {log.overtimeDate}
-                  </td>
-                  <td className="py-3 px-3 font-mono font-bold text-teal-700 whitespace-nowrap">
-                    {log.ticketNumber}
-                  </td>
-                  <td className="py-3 px-3 font-mono text-slate-600 whitespace-nowrap">
-                    {log.startTime} - {log.endTime}
-                  </td>
-                  <td className="py-3 px-3 font-bold text-slate-900 whitespace-nowrap">
-                    {log.totalHours} Jam
-                  </td>
-                  <td className="py-3 px-3 text-slate-700 max-w-xs truncate" title={log.workDescription}>
-                    {log.workDescription}
-                  </td>
-                  <td className="py-3 px-3 font-mono font-bold text-emerald-700 whitespace-nowrap">
-                    Rp {log.incentiveEstimate.toLocaleString("id-ID")}
-                  </td>
-                  <td className="py-3 px-3 text-right whitespace-nowrap">
-                    {log.status === "APPROVED" && (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
-                        <CheckCircle2 className="h-3 w-3" /> Disetujui
-                      </span>
-                    )}
-                    {log.status === "PENDING" && (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
-                        <AlertCircle className="h-3 w-3" /> Pending Review
-                      </span>
-                    )}
-                  </td>
+          {loading ? (
+            <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-500 font-medium">
+              <RefreshCw className="h-4 w-4 animate-spin text-teal-600" />
+              Memuat riwayat jam lembur...
+            </div>
+          ) : (
+            <table className="w-full text-left text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-slate-700 font-bold uppercase tracking-wider text-[11px]">
+                  <th className="py-3 px-3">Tanggal</th>
+                  {currentUserRole === "superadmin" && <th className="py-3 px-3">Teknisi</th>}
+                  <th className="py-3 px-3">No. Tiket</th>
+                  <th className="py-3 px-3">Jam Lembur</th>
+                  <th className="py-3 px-3">Total Jam</th>
+                  <th className="py-3 px-3">Uraian Pekerjaan Emergency</th>
+                  <th className="py-3 px-3">Insentif</th>
+                  <th className="py-3 px-3 text-right">Status</th>
                 </tr>
-              ))}
+              </thead>
+              <tbody className="divide-y divide-slate-100 font-medium">
+                {logs.map((log) => (
+                  <tr key={log.id} className="hover:bg-slate-50/80 transition-colors">
+                    <td className="py-3 px-3 font-semibold text-slate-900 whitespace-nowrap">
+                      {log.overtime_date}
+                    </td>
+                    {currentUserRole === "superadmin" && (
+                      <td className="py-3 px-3 font-mono text-slate-700 whitespace-nowrap">
+                        @{log.created_by_username}
+                      </td>
+                    )}
+                    <td className="py-3 px-3 font-mono font-bold text-teal-700 whitespace-nowrap">
+                      {log.ticket_number}
+                    </td>
+                    <td className="py-3 px-3 font-mono text-slate-600 whitespace-nowrap">
+                      {log.start_time} - {log.end_time}
+                    </td>
+                    <td className="py-3 px-3 font-bold text-slate-900 whitespace-nowrap">
+                      {log.total_hours} Jam
+                    </td>
+                    <td className="py-3 px-3 text-slate-700 max-w-xs truncate" title={log.work_description}>
+                      {log.work_description}
+                    </td>
+                    <td className="py-3 px-3 font-mono font-bold text-emerald-700 whitespace-nowrap">
+                      Rp {log.incentive_estimate.toLocaleString("id-ID")}
+                    </td>
+                    <td className="py-3 px-3 text-right whitespace-nowrap space-x-1.5">
+                      {log.status === "APPROVED" && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                          <CheckCircle2 className="h-3 w-3" /> Disetujui
+                        </span>
+                      )}
+                      {log.status === "REJECTED" && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-red-50 text-red-700 border border-red-200">
+                          <XCircle className="h-3 w-3" /> Ditolak
+                        </span>
+                      )}
+                      {log.status === "PENDING" && (
+                        <>
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                            <AlertCircle className="h-3 w-3" /> Pending
+                          </span>
+                          {currentUserRole === "superadmin" && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleReviewStatus(log.id, "APPROVED")}
+                                className="px-2 py-0.5 rounded-lg bg-emerald-600 text-white text-[10px] font-bold hover:bg-emerald-700"
+                              >
+                                Setujui
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleReviewStatus(log.id, "REJECTED")}
+                                className="px-2 py-0.5 rounded-lg bg-red-600 text-white text-[10px] font-bold hover:bg-red-700"
+                              >
+                                Tolak
+                              </button>
+                            </>
+                          )}
+                        </>
+                      )}
+                    </td>
+                  </tr>
+                ))}
 
-              {logs.length === 0 && (
-                <tr>
-                  <td colSpan={7} className="py-8 text-center text-slate-400 text-xs">
-                    Belum ada riwayat pengajuan jam lembur.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
+                {logs.length === 0 && (
+                  <tr>
+                    <td colSpan={currentUserRole === "superadmin" ? 8 : 7} className="py-8 text-center text-slate-400 text-xs">
+                      Belum ada riwayat pengajuan jam lembur.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
 
@@ -271,6 +394,11 @@ export default function OvertimePage() {
             </div>
 
             <form onSubmit={handleSubmitOvertime} className="mt-4 space-y-3.5 text-xs">
+              {formError && (
+                <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 font-semibold">
+                  {formError}
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
@@ -372,7 +500,6 @@ export default function OvertimePage() {
           </div>
         </div>
       )}
-
     </div>
   );
 }

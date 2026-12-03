@@ -1,16 +1,74 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@supabase/supabase-js";
+import { getSupabaseAdminClient } from "@/lib/supabase/server";
+import { getCurrentUser, recordStealthAuditLog, SynerixUser } from "@/lib/auth/session";
+import { canAccessResource } from "@/lib/auth/permissions";
+import { verifyIngestToken } from "@/lib/services/ingestTokenService";
+import { getActiveScraperConfig } from "@/lib/services/scraperConfigService";
 
-// Helper headers untuk Cross-Origin Resource Sharing (CORS)
-// Diperlukan agar Bookmarklet browser HP di domain Billingnesia dapat melakukan POST ke API Synerix
-const corsHeaders = {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, x-synerix-ingest-secret",
-};
+async function buildCorsHeaders(req: NextRequest): Promise<Record<string, string>> {
+    const requestOrigin = req.headers.get("origin");
+    const baseHeaders: Record<string, string> = {
+        "Access-Control-Allow-Methods": "POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, x-synerix-ingest-token, x-synerix-ingest-secret",
+        Vary: "Origin",
+    };
+
+    if (!requestOrigin) {
+        return baseHeaders;
+    }
+
+    try {
+        const parsedOrigin = new URL(requestOrigin).origin;
+        const allowedOrigins = new Set<string>([req.nextUrl.origin]);
+
+        if (process.env.NEXT_PUBLIC_APP_URL) {
+            try {
+                allowedOrigins.add(new URL(process.env.NEXT_PUBLIC_APP_URL).origin);
+            } catch {
+                // Abaikan URL env tidak valid
+            }
+        }
+        if (process.env.BILLINGNESIA_BASE_URL) {
+            try {
+                allowedOrigins.add(new URL(process.env.BILLINGNESIA_BASE_URL).origin);
+            } catch {
+                // Abaikan URL env tidak valid
+            }
+        }
+        if (process.env.ALLOWED_INGEST_ORIGINS) {
+            for (const entry of process.env.ALLOWED_INGEST_ORIGINS.split(",")) {
+                const trimmed = entry.trim();
+                if (!trimmed) continue;
+                try {
+                    allowedOrigins.add(new URL(trimmed).origin);
+                } catch {
+                    // Abaikan entry tidak valid
+                }
+            }
+        }
+
+        const scraperConfig = await getActiveScraperConfig().catch(() => null);
+        if (scraperConfig?.base_url) {
+            try {
+                allowedOrigins.add(new URL(scraperConfig.base_url).origin);
+            } catch {
+                // Abaikan URL config tidak valid
+            }
+        }
+
+        if (allowedOrigins.has(parsedOrigin)) {
+            baseHeaders["Access-Control-Allow-Origin"] = parsedOrigin;
+        }
+    } catch {
+        // Origin header tidak valid; tidak menambahkan Allow-Origin
+    }
+
+    return baseHeaders;
+}
 
 // Handler untuk Preflight Request CORS
-export async function OPTIONS() {
+export async function OPTIONS(req: NextRequest) {
+    const corsHeaders = await buildCorsHeaders(req);
     return new NextResponse(null, {
         status: 204,
         headers: corsHeaders,
@@ -43,16 +101,59 @@ function generateAutoClusterTag(): string {
     return `${prefix}-${day}`;
 }
 
-export async function POST(req: NextRequest) {
-    try {
-        // 1. Validasi Secret Token (Opsional, untuk keamanan ingest)
-        const expectedSecret = process.env.DISMANTLE_INGEST_SECRET || "synerix-ftth-secret-2026";
-        const providedSecret = req.headers.get("x-synerix-ingest-secret");
+function extractIngestToken(req: NextRequest): string | null {
+    const headerToken = req.headers.get("x-synerix-ingest-token")?.trim();
+    if (headerToken) return headerToken;
 
-        if (providedSecret && providedSecret !== expectedSecret) {
+    const authHeader = req.headers.get("authorization")?.trim();
+    if (authHeader && authHeader.toLowerCase().startsWith("bearer ")) {
+        return authHeader.slice(7).trim();
+    }
+
+    const legacyHeader = req.headers.get("x-synerix-ingest-secret")?.trim();
+    if (legacyHeader) return legacyHeader;
+
+    return null;
+}
+
+export async function POST(req: NextRequest) {
+    const corsHeaders = await buildCorsHeaders(req);
+
+    try {
+        // 1. Autentikasi: Token Ingest Per-User (Bookmarklet) atau Sesi Login Aktif
+        let actorUser: SynerixUser | null = null;
+        let authMethod: "ingest_token" | "session" = "ingest_token";
+
+        const rawIngestToken = extractIngestToken(req);
+        if (rawIngestToken) {
+            const verification = await verifyIngestToken(rawIngestToken);
+            if (!verification.valid || !verification.user) {
+                return NextResponse.json(
+                    { success: false, error: verification.error || "Token ingest tidak valid." },
+                    { status: 401, headers: corsHeaders }
+                );
+            }
+            actorUser = verification.user;
+            authMethod = "ingest_token";
+        } else {
+            const session = await getCurrentUser();
+            if (!session) {
+                return NextResponse.json(
+                    {
+                        success: false,
+                        error: "Autentikasi wajib: sertakan x-synerix-ingest-token yang valid atau sesi login aktif.",
+                    },
+                    { status: 401, headers: corsHeaders }
+                );
+            }
+            actorUser = session.user;
+            authMethod = "session";
+        }
+
+        if (!canAccessResource(actorUser, "dismantles", "write")) {
             return NextResponse.json(
-                { success: false, error: "Invalid Ingest Secret Token" },
-                { status: 401, headers: corsHeaders }
+                { success: false, error: "Akun tidak memiliki izin untuk menambah/mengubah data dismantle." },
+                { status: 403, headers: corsHeaders }
             );
         }
 
@@ -81,28 +182,17 @@ export async function POST(req: NextRequest) {
             );
         }
 
-        // Inisialisasi Supabase Client Server
-        const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
-        const supabaseKey =
-            process.env.SUPABASE_SERVICE_ROLE_KEY ||
-            process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-            "";
-
-        if (!supabaseUrl || !supabaseKey) {
-            return NextResponse.json(
-                { success: false, error: "Konfigurasi database server belum lengkap" },
-                { status: 500, headers: corsHeaders }
-            );
-        }
-
-        const supabase = createClient(supabaseUrl, supabaseKey);
+        const supabase = getSupabaseAdminClient();
 
         // 3. Normalisasi Nilai Default
         const cleanTicketId = ticket_id ? String(ticket_id).trim().toUpperCase() : null;
         const cleanCustomerId = customer_id ? String(customer_id).trim() : cleanTicketId || "UNKNOWN-CID";
         const cleanCustomerName = customer_name ? String(customer_name).trim() : "Pelanggan " + cleanCustomerId;
         const cleanAddress = address ? String(address).trim() : "Alamat belum tercatat di Billingnesia";
-        const cleanCluster = cluster_name && cluster_name.trim() !== "" ? cluster_name.trim() : generateAutoClusterTag();
+        const cleanCluster =
+            typeof cluster_name === "string" && cluster_name.trim() !== ""
+                ? cluster_name.trim()
+                : generateAutoClusterTag();
         const cleanUnpaid = typeof unpaid_amount === "number" ? unpaid_amount : Number(unpaid_amount) || 0;
 
         // Koordinat default (Area Operasional Banyumas / Purwokerto) jika GPS belum disetel
@@ -122,6 +212,9 @@ export async function POST(req: NextRequest) {
 
             existingTask = data;
         }
+
+        const clientIp = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "127.0.0.1";
+        const userAgent = req.headers.get("user-agent") || "unknown";
 
         if (existingTask) {
             // Update data yang ada tanpa menimpa progres status pengerjaan teknisi
@@ -150,6 +243,17 @@ export async function POST(req: NextRequest) {
                     { status: 500, headers: corsHeaders }
                 );
             }
+
+            await recordStealthAuditLog({
+                userId: actorUser.id,
+                username: actorUser.username,
+                actionType: "INGEST_DISMANTLE_UPSERT",
+                targetId: String(updated.id),
+                category: "DATA_ACTIVITY",
+                details: { ticket_id: updated.ticket_id, customer_id: cleanCustomerId, authMethod },
+                ipAddress: clientIp,
+                userAgent,
+            });
 
             return NextResponse.json(
                 {
@@ -201,6 +305,17 @@ export async function POST(req: NextRequest) {
                 { status: 500, headers: corsHeaders }
             );
         }
+
+        await recordStealthAuditLog({
+            userId: actorUser.id,
+            username: actorUser.username,
+            actionType: "INGEST_DISMANTLE_CREATE",
+            targetId: String(inserted.id),
+            category: "DATA_ACTIVITY",
+            details: { ticket_id: inserted.ticket_id, customer_id: cleanCustomerId, authMethod },
+            ipAddress: clientIp,
+            userAgent,
+        });
 
         return NextResponse.json(
             {

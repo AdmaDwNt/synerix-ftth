@@ -2,19 +2,16 @@
  * ============================================================================
  * MODUL       : Autentikasi Pengguna
  * FILE        : src/app/api/auth/login/route.ts
- * DESKRIPSI   : API Route untuk login per-user. Memverifikasi kredensial langsung
- *               ke Billingnesia, mendaftarkan/memperbarui pengguna di Supabase,
- *               membuat sesi terisolasi, dan menyematkan HTTP-Only cookie.
+ * DESKRIPSI   : API Route untuk login per-user. Memverifikasi rate limit persisten,
+ *               lockout progresif, CAPTCHA server-side, kredensial Billingnesia,
+ *               TOTP 2FA (jika aktif), dan menyimpan hash sesi terenkripsi.
  * ============================================================================
  */
 
-// ----------------------------------------------------------------------------
-// BAGIAN 1: IMPORT & DEPENDENCIES
-// ----------------------------------------------------------------------------
 import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@supabase/supabase-js";
+import { getSupabaseAdminClient } from "@/lib/supabase/server";
 import { loginToBillingnesia } from "@/lib/scraper/billingnesiaScraper";
-import { encryptPassword, generateSessionToken } from "@/lib/auth/crypto";
+import { encryptSecret, generateSessionToken, hashToken } from "@/lib/auth/crypto";
 import {
     SESSION_COOKIE_NAME,
     SESSION_MAX_AGE_SECONDS,
@@ -25,43 +22,31 @@ import {
     checkLoginSecurity,
     recordLoginFailure,
     recordLoginSuccess,
-    verifyServerCaptcha,
-    verifyTwoFactorOtp,
+    verifyUserTotp,
 } from "@/lib/services/loginSecurityService";
+import { verifyCaptchaChallenge } from "@/lib/security/captchaService";
 import { logStealthAudit } from "@/lib/services/auditLogService";
 
-// ----------------------------------------------------------------------------
-// BAGIAN 2: DEFINISI TIPE & INTERFACE (TYPESCRIPT CONTRACT)
-// ----------------------------------------------------------------------------
 interface LoginRequestBody {
     username?: string;
     password?: string;
+    captchaChallengeId?: string;
     captchaAnswer?: string;
-    expectedCaptcha?: string;
     twoFactorOtp?: string;
 }
 
-// ----------------------------------------------------------------------------
-// BAGIAN 3: KONSTANTA & KONFIGURASI
-// ----------------------------------------------------------------------------
-function getSupabaseServerClient() {
-    const url = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-    const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
-    return createClient(url, key, { auth: { persistSession: false } });
-}
-
-// ----------------------------------------------------------------------------
-// BAGIAN 4: LOGIKA UTAMA (CORE BUSINESS LOGIC - POST)
-// ----------------------------------------------------------------------------
 export async function POST(req: NextRequest) {
     try {
         const body: LoginRequestBody = await req.json();
         const rawUsername = (body.username || "").trim();
         const rawPassword = (body.password || "").trim();
-        const ipAddress = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || req.headers.get("x-real-ip") || "127.0.0.1";
+        const ipAddress =
+            req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+            req.headers.get("x-real-ip") ||
+            "127.0.0.1";
         const userAgent = req.headers.get("user-agent") || "unknown";
 
-        // 1. Pemeriksaan Keamanan Berlapis (IP Blocked, Rate Limit 429, Progressive Lockout)
+        // 1. Pemeriksaan Keamanan Berlapis (IP Blocked, Persistent Rate Limit 429, Progressive Lockout 423)
         const securityStatus = await checkLoginSecurity(rawUsername, ipAddress);
 
         if (securityStatus.isBlockedIp) {
@@ -73,6 +58,7 @@ export async function POST(req: NextRequest) {
                 details: { ipAddress, userAgent, reason: securityStatus.errorMessage },
                 ip_address: ipAddress,
                 user_agent: userAgent,
+                strict: true,
             });
             return NextResponse.json(
                 { success: false, error: securityStatus.errorMessage },
@@ -86,15 +72,17 @@ export async function POST(req: NextRequest) {
                 action_type: "RATE_LIMIT_EXCEEDED_429",
                 category: "BOT_INTRUSION",
                 risk_level: "WARNING",
-                details: { ipAddress, userAgent },
+                flagged_bot: true,
+                details: { ipAddress, userAgent, retryAfterSeconds: securityStatus.remainingLockoutSeconds },
                 ip_address: ipAddress,
                 user_agent: userAgent,
             });
             return NextResponse.json(
                 {
                     success: false,
-                    error: "Terlalu banyak percobaan login. Batas maksimal 5x per menit.",
+                    error: securityStatus.errorMessage || "Terlalu banyak percobaan login. Batas maksimal 5x per menit.",
                     rateLimited: true,
+                    remainingSeconds: securityStatus.remainingLockoutSeconds || 60,
                 },
                 { status: 429 }
             );
@@ -108,7 +96,6 @@ export async function POST(req: NextRequest) {
                     lockedOut: true,
                     remainingSeconds: securityStatus.remainingLockoutSeconds,
                     requiresCaptcha: true,
-                    requires2fa: true,
                 },
                 { status: 423 }
             );
@@ -121,43 +108,27 @@ export async function POST(req: NextRequest) {
             );
         }
 
-        // 2. Verifikasi CAPTCHA & 2FA jika diwajibkan (Percobaan ke-3 dan seterusnya)
+        const normalizedUsername = rawUsername.toLowerCase();
+
+        // 2. Verifikasi CAPTCHA Server-Side (wajib sejak percobaan ke-3)
         if (securityStatus.requiresCaptcha) {
-            const isCaptchaValid = verifyServerCaptcha(
-                body.captchaAnswer || "",
-                body.expectedCaptcha || ""
+            const captchaResult = await verifyCaptchaChallenge(
+                body.captchaChallengeId || "",
+                body.captchaAnswer || ""
             );
-            if (!isCaptchaValid) {
-                await recordLoginFailure(rawUsername, ipAddress);
+            if (!captchaResult.valid) {
+                const failureInfo = await recordLoginFailure(normalizedUsername, ipAddress);
                 return NextResponse.json(
                     {
                         success: false,
-                        error: "Kode verifikasi CAPTCHA tidak cocok. Silakan coba lagi.",
+                        error: captchaResult.reason || "Verifikasi CAPTCHA tidak cocok.",
                         requiresCaptcha: true,
-                        requires2fa: securityStatus.requires2fa,
+                        failedCount: failureInfo.failedCount,
                     },
                     { status: 400 }
                 );
             }
         }
-
-        if (securityStatus.requires2fa) {
-            const is2faValid = verifyTwoFactorOtp(body.twoFactorOtp || "");
-            if (!is2faValid) {
-                await recordLoginFailure(rawUsername, ipAddress);
-                return NextResponse.json(
-                    {
-                        success: false,
-                        error: "Kode Verifikasi Dua Langkah (2FA / OTP) tidak valid.",
-                        requiresCaptcha: true,
-                        requires2fa: true,
-                    },
-                    { status: 401 }
-                );
-            }
-        }
-
-        const normalizedUsername = rawUsername.toLowerCase();
 
         // 3. Verifikasi kredensial langsung ke Billingnesia
         let sessionCookie: string;
@@ -167,8 +138,7 @@ export async function POST(req: NextRequest) {
             const loginResult = await loginToBillingnesia(rawUsername, rawPassword);
             sessionCookie = loginResult.sessionCookie;
             responseBody = loginResult.body;
-        } catch (authErr) {
-            // Catat kegagalan & update progressive lockout
+        } catch {
             const failureInfo = await recordLoginFailure(normalizedUsername, ipAddress);
 
             await logStealthAudit({
@@ -186,26 +156,24 @@ export async function POST(req: NextRequest) {
                 user_agent: userAgent,
             });
 
-            // Anti Account Enumeration: Pesan seragam "Email atau password salah."
+            // Anti Account Enumeration: pesan seragam
             return NextResponse.json(
                 {
                     success: false,
                     error: "Email atau password salah.",
                     failedCount: failureInfo.failedCount,
                     lockoutMinutes: failureInfo.lockoutMinutes,
+                    lockedOut: failureInfo.lockoutMinutes > 0,
+                    remainingSeconds: failureInfo.lockoutMinutes * 60,
                     requiresCaptcha: failureInfo.failedCount >= 2,
-                    requires2fa: failureInfo.failedCount >= 2,
                 },
                 { status: 401 }
             );
         }
 
-        // Login Berhasil -> Reset security failure counter
-        await recordLoginSuccess(normalizedUsername, ipAddress);
+        const supabase = getSupabaseAdminClient();
 
-        const supabase = getSupabaseServerClient();
-
-        // 2. Periksa apakah user sudah terdaftar di database Synerix
+        // 4. Cari user lokal di database Synerix
         const { data: existingUser, error: findErr } = await supabase
             .from("synerix_users")
             .select("*")
@@ -213,12 +181,11 @@ export async function POST(req: NextRequest) {
             .maybeSingle();
 
         if (findErr) {
-            console.error("Gagal memeriksa user di Supabase:", findErr);
+            throw new Error(`Gagal memeriksa akun di database: ${findErr.message}`);
         }
 
         let userRecord = existingUser;
 
-        // 3. Jika user sudah ada, cek status aktif & perbarui password terenkripsi
         if (userRecord) {
             if (!userRecord.is_active) {
                 return NextResponse.json(
@@ -230,11 +197,50 @@ export async function POST(req: NextRequest) {
                 );
             }
 
-            // Perbarui password terenkripsi & waktu login terakhir
+            // 5. Verifikasi 2FA TOTP Authenticator (hanya jika akun sudah menautkan TOTP)
+            if (userRecord.totp_enabled && userRecord.totp_secret_encrypted) {
+                const otpInput = (body.twoFactorOtp || "").trim();
+                if (!otpInput) {
+                    return NextResponse.json(
+                        {
+                            success: false,
+                            error: "Akun ini dilindungi 2FA. Masukkan 6-digit kode Authenticator Anda.",
+                            requires2faChallenge: true,
+                        },
+                        { status: 401 }
+                    );
+                }
+
+                const isTotpValid = verifyUserTotp(userRecord.totp_secret_encrypted, otpInput);
+                if (!isTotpValid) {
+                    const failureInfo = await recordLoginFailure(normalizedUsername, ipAddress);
+                    await logStealthAudit({
+                        user_id: userRecord.id,
+                        username: userRecord.username,
+                        action_type: "LOGIN_2FA_FAILED",
+                        category: "AUTH_SESSION",
+                        risk_level: "WARNING",
+                        details: { failed_count: failureInfo.failedCount, ipAddress },
+                        ip_address: ipAddress,
+                        user_agent: userAgent,
+                    });
+                    return NextResponse.json(
+                        {
+                            success: false,
+                            error: "Kode 2FA Authenticator tidak valid.",
+                            requires2faChallenge: true,
+                            failedCount: failureInfo.failedCount,
+                            requiresCaptcha: failureInfo.failedCount >= 2,
+                        },
+                        { status: 401 }
+                    );
+                }
+            }
+
+            // Perbarui waktu login terakhir (tidak menyimpan password Billingnesia plaintext/reversible)
             const { data: updatedUser, error: updateErr } = await supabase
                 .from("synerix_users")
                 .update({
-                    encrypted_billing_password: encryptPassword(rawPassword),
                     last_login_at: new Date().toISOString(),
                     updated_at: new Date().toISOString(),
                 })
@@ -246,35 +252,20 @@ export async function POST(req: NextRequest) {
                 userRecord = updatedUser;
             }
         } else {
-            // 4. Jika user belum ada di Synerix, daftarkan secara otomatis
-            // Tentukan Role: Superadmin jika username sama dengan BILLINGNESIA_USERNAME di .env
-            // atau jika belum ada user sama sekali di database
-            let assignedRole: UserRole = "technician";
-
-            const envAdmin = (process.env.BILLINGNESIA_USERNAME || "").trim().toLowerCase();
-            if (envAdmin && normalizedUsername === envAdmin) {
-                assignedRole = "superadmin";
-            } else {
-                const { count } = await supabase.from("synerix_users").select("*", { count: "exact", head: true });
-                if (count === 0) {
-                    assignedRole = "superadmin";
-                }
-            }
-
-            // Ekstraksi nama lengkap atau default nama berhuruf kapital
+            // Pengguna baru selalu didaftarkan dengan role paling aman ("technician"),
+            // TIDAK ada auto-promote menjadi superadmin berdasarkan urutan login atau env username.
+            const assignedRole: UserRole = "technician";
             const detectedName = extractFullNameFromBillingHtml(responseBody, rawUsername);
 
             const { data: newUser, error: insertErr } = await supabase
                 .from("synerix_users")
                 .insert({
                     username: normalizedUsername,
-                    encrypted_billing_password: encryptPassword(rawPassword),
+                    encrypted_billing_password: null,
                     full_name: detectedName,
                     role: assignedRole,
                     is_active: true,
-                    allowed_routes: assignedRole === "superadmin"
-                        ? ["/work-logs", "/dismantles", "/mapping", "/core-guide", "/shifts", "/admin/users", "/admin/audit-logs"]
-                        : ["/work-logs", "/dismantles", "/mapping", "/core-guide", "/shifts"],
+                    allowed_routes: ["/work-logs", "/dismantles", "/mapping", "/core-guide", "/shifts"],
                     last_login_at: new Date().toISOString(),
                 })
                 .select()
@@ -291,14 +282,20 @@ export async function POST(req: NextRequest) {
             userRecord = newUser;
         }
 
-        // 5. Buat Sesi Baru di Tabel user_sessions
+        // Login & MFA berhasil -> reset failure counter
+        await recordLoginSuccess(normalizedUsername, ipAddress);
+
+        // 6. Buat sesi baru dengan token_hash (SHA-256) dan cookie Billingnesia terenkripsi
         const sessionToken = generateSessionToken(32);
-        const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(); // 24 Jam
+        const tokenHash = hashToken(sessionToken);
+        const expiresAt = new Date(Date.now() + SESSION_MAX_AGE_SECONDS * 1000).toISOString();
+        const encryptedBillingCookie = encryptSecret(sessionCookie);
 
         const { error: sessionInsertErr } = await supabase.from("user_sessions").insert({
             user_id: userRecord.id,
-            session_token: sessionToken,
-            billingnesia_cookie: sessionCookie,
+            token_hash: tokenHash,
+            billingnesia_cookie_encrypted: encryptedBillingCookie,
+            expires_at: expiresAt,
             cookie_expires_at: expiresAt,
             created_at: new Date().toISOString(),
             last_active_at: new Date().toISOString(),
@@ -312,20 +309,24 @@ export async function POST(req: NextRequest) {
             );
         }
 
-        // 6. Catat Stealth Audit Log
-        recordStealthAuditLog({
+        // 7. Catat Stealth Audit Log
+        await recordStealthAuditLog({
             userId: userRecord.id,
             username: userRecord.username,
             actionType: "LOGIN",
+            category: "AUTH_SESSION",
+            riskLevel: "INFO",
             details: {
                 role: userRecord.role,
                 login_method: "billingnesia_direct",
+                totp_used: Boolean(userRecord.totp_enabled),
             },
             ipAddress,
             userAgent,
-        }).catch(() => {});
+            strict: true,
+        });
 
-        // 7. Siapkan Response dengan HTTP-Only Cookie
+        // 8. Return HTTP-Only Cookie
         const response = NextResponse.json({
             success: true,
             user: {
@@ -351,23 +352,15 @@ export async function POST(req: NextRequest) {
     } catch (err) {
         console.error("Fatal error pada API Login:", err);
         return NextResponse.json(
-            { success: false, error: err instanceof Error ? err.message : "Terjadi kesalahan internal pada server." },
+            { success: false, error: "Terjadi kesalahan internal pada server saat proses login." },
             { status: 500 }
         );
     }
 }
 
-// ----------------------------------------------------------------------------
-// BAGIAN 5: HELPER / UTILITY FUNCTIONS
-// ----------------------------------------------------------------------------
-
-/**
- * Mencoba mengekstrak nama pengguna dari respon HTML dashboard Billingnesia
- */
 function extractFullNameFromBillingHtml(html: string, fallbackUsername: string): string {
     if (!html) return formatFallbackName(fallbackUsername);
 
-    // Cari pola nama pada profil header
     const profileMatch =
         html.match(/<span[^>]*class="[^"]*(?:user-name|profile-name|font-semibold)[^"]*"[^>]*>([^<]+)<\/span>/i) ||
         html.match(/<div[^>]*class="[^"]*user-info[^"]*"[^>]*>[\s\S]*?<h[4-6][^>]*>([^<]+)<\/h[4-6]>/i);
@@ -388,8 +381,3 @@ function formatFallbackName(username: string): string {
         .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
         .join(" ");
 }
-
-// ----------------------------------------------------------------------------
-// BAGIAN 6: EXPORT & PUBLIC API
-// ----------------------------------------------------------------------------
-// Handler POST diekspor untuk Next.js Route Handler

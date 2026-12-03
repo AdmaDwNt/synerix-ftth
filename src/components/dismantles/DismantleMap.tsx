@@ -19,7 +19,6 @@ import {
     User,
     Eye
 } from "lucide-react";
-import { createClient } from "@/lib/supabase/client";
 
 // Marker SVG Generator per Status Dismantle
 const createDismantleMarkerIcon = (colorHex: string, label: string) => {
@@ -74,8 +73,6 @@ export default function DismantleMap({
     onOpenCustomerDetail,
     userLocation,
 }: DismantleMapProps) {
-    const supabase = createClient();
-
     // Local state checklist progres dismantle per tugas (ONT, Kabel, Tagihan)
     const [dismantleProgressMap, setDismantleProgressMap] = useState<
         Record<string, { ont: boolean; cable: boolean; bill: boolean }>
@@ -88,7 +85,7 @@ export default function DismantleMap({
             return { ...prev, [taskId]: updated };
         });
 
-        // Simpan catatan penanda ke Supabase
+        // Simpan catatan penanda melalui Server API
         try {
             const currentObj = dismantleProgressMap[taskId] || { ont: false, cable: false, bill: false };
             const updated = { ...currentObj, [itemType]: !currentObj[itemType] };
@@ -96,7 +93,11 @@ export default function DismantleMap({
             if (task) {
                 const accessories = (task.accessories || []).filter((a) => !a.startsWith("PROGRESS_ITEMS:"));
                 accessories.push(`PROGRESS_ITEMS:${JSON.stringify(updated)}`);
-                await supabase.from("dismantle_tasks").update({ accessories }).eq("id", taskId);
+                await fetch(`/api/dismantles/${encodeURIComponent(taskId)}`, {
+                    method: "PATCH",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ accessories, syncWorkLogs: false }),
+                });
             }
         } catch (e) {
             console.warn("Gagal update progress item:", e);

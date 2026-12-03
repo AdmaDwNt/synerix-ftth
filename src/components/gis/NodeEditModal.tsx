@@ -15,14 +15,12 @@ import {
 } from "lucide-react";
 import { NetworkNode, NodeType, NodeStatus, KmlLayer } from "@/lib/types/gis";
 import CustomSelect, { SelectOption } from "@/components/ui/CustomSelect";
-import { SupabaseClient } from "@supabase/supabase-js";
 
 interface NodeEditModalProps {
     isOpen: boolean;
     onClose: () => void;
     node: NetworkNode | null;
     layers: KmlLayer[];
-    supabase: SupabaseClient;
     onSaved: (updatedNode: NetworkNode) => void;
     onDeleted: (nodeId: string) => void;
 }
@@ -32,7 +30,6 @@ export default function NodeEditModal({
     onClose,
     node,
     layers,
-    supabase,
     onSaved,
     onDeleted,
 }: NodeEditModalProps) {
@@ -126,25 +123,18 @@ export default function NodeEditModal({
         };
 
         try {
-            const { data, error } = await supabase
-                .from("network_nodes")
-                .update(updatedData)
-                .eq("id", node.id)
-                .select()
-                .single();
-
-            if (error) throw error;
-
-            // Catat audit log
-            await supabase.from("gis_audit_logs").insert({
-                entity_type: "NODE",
-                entity_id: node.id,
-                entity_name: name.trim(),
-                action: "UPDATE",
-                changes_summary: updatedData,
+            const res = await fetch("/api/gis", {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "update_node", id: node.id, payload: updatedData }),
             });
+            const json = await res.json();
 
-            onSaved(data as NetworkNode);
+            if (!res.ok || !json.success || !json.data) {
+                throw new Error(json.error || "Gagal menyimpan perubahan node.");
+            }
+
+            onSaved(json.data as NetworkNode);
             onClose();
         } catch (err: any) {
             console.error("Gagal update node:", err);
@@ -161,16 +151,13 @@ export default function NodeEditModal({
 
         setDeleting(true);
         try {
-            const { error } = await supabase.from("network_nodes").delete().eq("id", node.id);
-            if (error) throw error;
-
-            // Catat audit log
-            await supabase.from("gis_audit_logs").insert({
-                entity_type: "NODE",
-                entity_id: node.id,
-                entity_name: node.name,
-                action: "DELETE",
+            const res = await fetch(`/api/gis?entity=node&id=${encodeURIComponent(node.id)}`, {
+                method: "DELETE",
             });
+            const json = await res.json();
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || "Gagal menghapus node.");
+            }
 
             onDeleted(node.id);
             onClose();

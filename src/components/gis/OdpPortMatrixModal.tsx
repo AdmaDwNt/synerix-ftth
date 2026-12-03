@@ -14,14 +14,12 @@ import {
     RefreshCw,
 } from "lucide-react";
 import { NetworkNode, OdpPort, PortStatus } from "@/lib/types/gis";
-import { SupabaseClient } from "@supabase/supabase-js";
 import CustomSelect, { SelectOption } from "@/components/ui/CustomSelect";
 
 interface OdpPortMatrixModalProps {
     isOpen: boolean;
     onClose: () => void;
     node: NetworkNode | null;
-    supabase: SupabaseClient;
     onPortsUpdated?: () => void;
 }
 
@@ -29,7 +27,6 @@ export default function OdpPortMatrixModal({
     isOpen,
     onClose,
     node,
-    supabase,
     onPortsUpdated,
 }: OdpPortMatrixModalProps) {
     if (!isOpen || !node) return null;
@@ -55,17 +52,16 @@ export default function OdpPortMatrixModal({
         { value: "DAMAGED", label: "Port Rusak / Redaman Drop", colorDot: "bg-red-500" },
     ];
 
-    // Fetch daftar port untuk node ini
+    // Fetch daftar port untuk node ini melalui Server API
     const fetchPorts = async () => {
         setLoading(true);
         try {
-            const { data, error } = await supabase
-                .from("odp_ports")
-                .select("*")
-                .eq("node_id", node.id)
-                .order("port_number", { ascending: true });
-
-            if (error) throw error;
+            const res = await fetch(`/api/gis?type=odp-ports&nodeId=${encodeURIComponent(node.id)}`);
+            const json = await res.json();
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || "Gagal memuat port ODP.");
+            }
+            const data = Array.isArray(json.data) ? json.data : [];
 
             if (data && data.length > 0) {
                 setPorts(data);
@@ -120,25 +116,21 @@ export default function OdpPortMatrixModal({
         };
 
         try {
-            const { data, error } = await supabase
-                .from("odp_ports")
-                .upsert(payload, { onConflict: "node_id,port_number" })
-                .select()
-                .single();
+            const res = await fetch("/api/gis", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "upsert_odp_port", payload }),
+            });
+            const json = await res.json();
 
-            if (error) throw error;
+            if (!res.ok || !json.success || !json.data) {
+                throw new Error(json.error || "Gagal menyimpan data port ODP.");
+            }
 
-            // Hitung ulang port terpakai di network_nodes
             const updatedPorts = ports.map((p) =>
-                p.port_number === selectedPort.port_number ? (data as OdpPort) : p
+                p.port_number === selectedPort.port_number ? (json.data as OdpPort) : p
             );
             setPorts(updatedPorts);
-
-            const occupiedCount = updatedPorts.filter((p) => p.status === "OCCUPIED").length;
-            await supabase
-                .from("network_nodes")
-                .update({ used_ports: occupiedCount, updated_at: new Date().toISOString() })
-                .eq("id", node.id);
 
             setSelectedPort(null);
             if (onPortsUpdated) onPortsUpdated();

@@ -12,7 +12,7 @@
 // ----------------------------------------------------------------------------
 import { NextRequest, NextResponse } from "next/server";
 import { scrapeWorkTicketsTable } from "@/lib/scraper/billingnesiaScraper";
-import { getCurrentUser } from "@/lib/auth/session";
+import { requireApiAuth, recordStealthAuditLog } from "@/lib/auth/session";
 
 // ----------------------------------------------------------------------------
 // BAGIAN 2: DEFINISI TIPE & INTERFACE (TYPESCRIPT CONTRACT)
@@ -36,12 +36,13 @@ export const dynamic = "force-dynamic";
 // ----------------------------------------------------------------------------
 export async function POST(req: NextRequest) {
     try {
+        const { auth, errorResponse } = await requireApiAuth({ resource: "scraper_read", action: "read" });
+        if (errorResponse) return errorResponse;
+
         const body: WorkTicketsRequestBody = await req.json().catch(() => ({}));
         const { date, jenis, page, perPage, search } = body;
 
-        // Ambil sesi user aktif jika ada
-        const auth = await getCurrentUser();
-        const userCookie = auth?.billingnesiaCookie;
+        const userCookie = auth.billingnesiaCookie;
 
         const result = await scrapeWorkTicketsTable({
             date,
@@ -50,6 +51,16 @@ export async function POST(req: NextRequest) {
             perPage: perPage ? Number(perPage) : 25,
             search,
             userSessionCookie: userCookie,
+        });
+
+        await recordStealthAuditLog({
+            userId: auth.user.id,
+            username: auth.user.username,
+            actionType: "SCRAPE_WORK_TICKETS",
+            category: "DATA_ACTIVITY",
+            details: { date, jenis: jenis || "TEKNIS", page: page || 1, search: search || null },
+            ipAddress: req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "127.0.0.1",
+            userAgent: req.headers.get("user-agent") || "unknown",
         });
 
         return NextResponse.json({

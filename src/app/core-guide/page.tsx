@@ -7,27 +7,23 @@ import ColorReferenceTable from "@/components/core-guide/ColorReferenceTable";
 import SplitterLossReference from "@/components/core-guide/SplitterLossReference";
 import JointBoxList from "@/components/core-guide/JointBoxList";
 import { JointBox } from "@/lib/types/coreGuide";
-import { createClient } from "@/lib/supabase/client";
 
 export default function CoreGuidePage() {
-    const supabase = createClient();
     const [activeTab, setActiveTab] = useState<"CALCULATOR" | "SPLITTER" | "JOINT_BOXES">("CALCULATOR");
     const [jointBoxes, setJointBoxes] = useState<JointBox[]>([]);
     const [loading, setLoading] = useState(false);
 
-    // Fetch data Joint Box dari Supabase
+    // Fetch data Joint Box dari Server API
     const fetchJointBoxes = async () => {
         setLoading(true);
         try {
-            const { data, error } = await supabase
-                .from("joint_boxes")
-                .select("*")
-                .order("created_at", { ascending: false });
+            const res = await fetch("/api/core-guide");
+            const json = await res.json();
 
-            if (data) {
-                setJointBoxes(data as JointBox[]);
-            } else if (error) {
-                console.error("Error fetching joint boxes from Supabase:", error.message);
+            if (res.ok && json.success && Array.isArray(json.data)) {
+                setJointBoxes(json.data as JointBox[]);
+            } else {
+                console.error("Error fetching joint boxes:", json.error);
                 setJointBoxes([]);
             }
         } catch (e) {
@@ -44,52 +40,44 @@ export default function CoreGuidePage() {
 
     // Tambah Joint Box Baru
     const handleAddNewBox = async (newBoxData: Partial<JointBox>) => {
-        const payload: JointBox = {
-            id: crypto.randomUUID(),
-            name: newBoxData.name || "JB-BARU",
-            closure_type: newBoxData.closure_type || "DOME_CLOSURE",
-            cluster_area: newBoxData.cluster_area || "Umum",
-            pole_number: newBoxData.pole_number || null,
-            latitude: newBoxData.latitude || -7.8182,
-            longitude: newBoxData.longitude || 111.9954,
-            capacity_cores: newBoxData.capacity_cores || 24,
-            tray_count: newBoxData.tray_count || 2,
-            notes: newBoxData.notes || null,
-            created_at: new Date().toISOString(),
-        };
-
-        const { error } = await supabase.from("joint_boxes").insert([payload]);
-        if (error) {
-            console.error("Gagal simpan ke Supabase:", error.message);
-            throw error;
+        const res = await fetch("/api/core-guide", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ entity: "joint_box", payload: newBoxData }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json.success || !json.data) {
+            throw new Error(json.error || "Gagal menyimpan Joint Box.");
         }
 
-        setJointBoxes((prev) => [payload, ...prev]);
+        setJointBoxes((prev) => [json.data as JointBox, ...prev]);
     };
 
     // Update Joint Box
     const handleUpdateBox = async (id: string, updatedData: Partial<JointBox>) => {
-        const { error } = await supabase
-            .from("joint_boxes")
-            .update({ ...updatedData, updated_at: new Date().toISOString() })
-            .eq("id", id);
-
-        if (error) {
-            console.error("Gagal update ke Supabase:", error.message);
-            throw error;
+        const res = await fetch("/api/core-guide", {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ entity: "joint_box", id, payload: updatedData }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json.success) {
+            throw new Error(json.error || "Gagal memperbarui Joint Box.");
         }
 
         setJointBoxes((prev) =>
-            prev.map((box) => (box.id === id ? { ...box, ...updatedData } : box))
+            prev.map((box) => (box.id === id ? ((json.data as JointBox) || { ...box, ...updatedData }) : box))
         );
     };
 
     // Delete Joint Box
     const handleDeleteBox = async (id: string) => {
-        const { error } = await supabase.from("joint_boxes").delete().eq("id", id);
-        if (error) {
-            console.error("Gagal hapus dari Supabase:", error.message);
-            throw error;
+        const res = await fetch(`/api/core-guide?entity=joint_box&id=${encodeURIComponent(id)}`, {
+            method: "DELETE",
+        });
+        const json = await res.json();
+        if (!res.ok || !json.success) {
+            throw new Error(json.error || "Gagal menghapus Joint Box.");
         }
 
         setJointBoxes((prev) => prev.filter((box) => box.id !== id));

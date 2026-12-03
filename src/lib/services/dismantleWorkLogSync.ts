@@ -4,26 +4,22 @@ import { DismantleTask } from "@/lib/types/dismantle";
 /**
  * Service Sinkronisasi Otomatis Antara Tugas Dismantle dan Daftar Pekerjaan (Work Logs)
  * Aturan Bisnis:
- * - Jika status tugas masih "QUEUE" (belum ada progres): TIDAK dimasukkan ke daftar pekerjaan.
- * - Jika status tugas adalah "IN_PROGRESS" atau "COMPLETED" (sudah ada progres):
- *   OTOMATIS masuk ke tabel `work_logs` (kategori: DISMANTLE).
- * - Mencegah duplikasi data pekerjaan dengan mencari existing log berdasarkan dismantle_id atau customer_id.
+ * - Jika status masih "QUEUE": TIDAK dimasukkan ke work_logs.
+ * - Jika status "IN_PROGRESS" atau "COMPLETED":
+ *   Otomatis disinkronkan ke `work_logs` dengan relasi ID eksplisit (`related_dismantle_id`)
+ *   dan `user_id` pemilik tugas yang sah (bukan text matching `.ilike`).
  */
 export async function syncDismantleToWorkLogs(
     task: DismantleTask,
-    supabase: SupabaseClient
+    supabase: SupabaseClient,
+    actor: { id: string; username: string }
 ): Promise<{ synced: boolean; action?: "created" | "updated" | "skipped"; error?: string }> {
     try {
-        // 1. Jika belum ada progres (status masih QUEUE), jangan masukkan ke pekerjaan
         if (task.status === "QUEUE") {
             return { synced: false, action: "skipped" };
         }
 
-        // 2. Siapkan data judul & deskripsi terstruktur
         const logTitle = `[DISMANTLE] ${task.customer_name} (${task.customer_id})`;
-        const searchPattern = `%${task.customer_id}%`;
-
-        // Format deskripsi lengkap dari atribut dismantle & instalasi
         const details: string[] = [
             `Penarikan ONT/STB dari pelanggan churn.`,
             `Alamat: ${task.address}`,
@@ -40,8 +36,6 @@ export async function syncDismantleToWorkLogs(
         ].filter(Boolean);
 
         const caseDescription = details.join("\n");
-
-        // Format resolusi berdasarkan status
         let resolution = "";
         let workLogStatus: "IN_PROGRESS" | "DONE" = "IN_PROGRESS";
 
@@ -53,21 +47,18 @@ export async function syncDismantleToWorkLogs(
             resolution = `Teknisi${task.technician_name ? ` ${task.technician_name}` : ""} sedang dalam perjalanan atau proses penarikan di lokasi.`;
         }
 
-        // 3. Cek apakah log untuk pelanggan ini sudah pernah dicatat di work_logs
-        const { data: existingLogs, error: searchErr } = await supabase
+        // Cari log eksisting secara akurat via related_dismantle_id
+        const { data: existingLog, error: searchErr } = await supabase
             .from("work_logs")
-            .select("id, title, status")
-            .ilike("title", searchPattern)
-            .eq("category", "DISMANTLE")
-            .limit(1);
+            .select("id, user_id")
+            .eq("related_dismantle_id", task.id)
+            .maybeSingle();
 
         if (searchErr) {
-            console.warn("Gagal mengecek existing work_log:", searchErr);
+            return { synced: false, error: searchErr.message };
         }
 
-        if (existingLogs && existingLogs.length > 0 && existingLogs[0]) {
-            // Log sudah ada -> Update status & resolusi
-            const existingId = existingLogs[0].id;
+        if (existingLog) {
             const { error: updateErr } = await supabase
                 .from("work_logs")
                 .update({
@@ -76,44 +67,43 @@ export async function syncDismantleToWorkLogs(
                     case_description: caseDescription,
                     latitude: task.latitude,
                     longitude: task.longitude,
+                    ...(!existingLog.user_id ? { user_id: actor.id, created_by_username: actor.username } : {}),
+                    updated_at: new Date().toISOString(),
                 })
-                .eq("id", existingId);
+                .eq("id", existingLog.id);
 
             if (updateErr) {
-                console.error("Gagal mengupdate work_logs:", updateErr);
                 return { synced: false, error: updateErr.message };
             }
-
             return { synced: true, action: "updated" };
-        } else {
-            // Log belum ada -> Insert pekerjaan baru
-            const newLogPayload = {
-                id: crypto.randomUUID(),
-                title: logTitle,
-                category: "DISMANTLE",
-                case_description: caseDescription,
-                resolution,
-                optical_power_in: null,
-                optical_power_out: null,
-                status: workLogStatus,
-                latitude: task.latitude,
-                longitude: task.longitude,
-                created_at: new Date().toISOString(),
-            };
-
-            const { error: insertErr } = await supabase
-                .from("work_logs")
-                .insert([newLogPayload]);
-
-            if (insertErr) {
-                console.error("Gagal insert ke work_logs:", insertErr);
-                return { synced: false, error: insertErr.message };
-            }
-
-            return { synced: true, action: "created" };
         }
+
+        const newLogPayload = {
+            id: crypto.randomUUID(),
+            title: logTitle,
+            category: "DISMANTLE",
+            case_description: caseDescription,
+            resolution,
+            optical_power_in: null,
+            optical_power_out: null,
+            status: workLogStatus,
+            latitude: task.latitude,
+            longitude: task.longitude,
+            user_id: actor.id,
+            created_by_username: actor.username,
+            related_dismantle_id: task.id,
+            related_ticket_id: task.ticket_id || null,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+        };
+
+        const { error: insertErr } = await supabase.from("work_logs").insert([newLogPayload]);
+        if (insertErr) {
+            return { synced: false, error: insertErr.message };
+        }
+
+        return { synced: true, action: "created" };
     } catch (err: unknown) {
-        console.error("Error pada syncDismantleToWorkLogs:", err);
         return {
             synced: false,
             error: err instanceof Error ? err.message : String(err),

@@ -5,7 +5,6 @@ import { useRouter } from "next/navigation";
 import dynamic from "next/dynamic";
 import { DismantleTask, DismantleStatus } from "@/lib/types/dismantle";
 import { calculateHaversineDistance } from "@/lib/ftth/distance";
-import { createClient } from "@/lib/supabase/client";
 import DismantleCard from "@/components/dismantles/DismantleCard";
 import DismantleTable from "@/components/dismantles/DismantleTable";
 import DataTablePagination from "@/components/layout/DataTablePagination";
@@ -20,7 +19,6 @@ import HandoverSummaryTable from "@/components/dismantles/HandoverSummaryTable";
 import DismantleDetailedList from "@/components/dismantles/DismantleDetailedList";
 import CustomSelect, { SelectOption } from "@/components/ui/CustomSelect";
 import { useSynerixUI } from "@/components/providers/SynerixUIProvider";
-import { syncDismantleToWorkLogs } from "@/lib/services/dismantleWorkLogSync";
 import {
     Truck,
     ListFilter,
@@ -52,7 +50,6 @@ const DismantleMap = dynamic(() => import("@/components/dismantles/DismantleMap"
 });
 
 export default function DismantlesPage() {
-    const supabase = createClient();
     const router = useRouter();
     const searchInputRef = useRef<HTMLInputElement>(null);
     const [tasks, setTasks] = useState<DismantleTask[]>([]);
@@ -111,19 +108,17 @@ export default function DismantlesPage() {
     const [userLocation, setUserLocation] = useState<{ lat: number; lng: number } | null>(null);
     const [locationActive, setLocationActive] = useState(false);
 
-    // Ambil data murni 100% dari Supabase
+    // Ambil data murni 100% dari Server API
     const fetchDismantleTasks = async () => {
         setLoading(true);
         try {
-            const { data, error } = await supabase
-                .from("dismantle_tasks")
-                .select("*")
-                .order("created_at", { ascending: false });
+            const res = await fetch("/api/dismantles");
+            const json = await res.json();
 
-            if (data) {
-                setTasks(data as DismantleTask[]);
-            } else if (error) {
-                console.error("Gagal mengambil data dismantle dari Supabase:", error.message);
+            if (res.ok && json.success && Array.isArray(json.data)) {
+                setTasks(json.data as DismantleTask[]);
+            } else {
+                console.error("Gagal mengambil data dismantle:", json.error);
                 setTasks([]);
             }
         } catch (e) {
@@ -170,22 +165,14 @@ export default function DismantlesPage() {
         );
     };
 
-    // Callback saat input manual berhasil
+    // Callback saat input manual berhasil (sinkronisasi work_logs ditangani server API)
     const handleAddSuccess = async (newTask: DismantleTask) => {
         setTasks((prev) => [newTask, ...prev]);
-        // Jika tugas langsung berstatus IN_PROGRESS atau COMPLETED, otomatis sinkronkan ke daftar pekerjaan
-        if (newTask.status !== "QUEUE") {
-            await syncDismantleToWorkLogs(newTask, supabase);
-        }
     };
 
     // Callback saat edit berhasil
     const handleEditSuccess = async (updatedTask: DismantleTask) => {
         setTasks((prev) => prev.map((t) => (t.id === updatedTask.id ? updatedTask : t)));
-        // Sinkronisasi otomatis ke work_logs jika sudah ada progres
-        if (updatedTask.status !== "QUEUE") {
-            await syncDismantleToWorkLogs(updatedTask, supabase);
-        }
     };
 
     // Callback saat import batch berhasil
@@ -208,97 +195,92 @@ export default function DismantlesPage() {
             onAction: async () => {
                 // Kembalikan ke UI & database jika di-undo
                 try {
-                    await supabase.from("dismantle_tasks").insert([task]);
-                    setTasks((prev) => [task, ...prev]);
-                    toast("info", `Tugas ${task.customer_name} berhasil dipulihkan.`, {
-                        title: "Dibatalkan",
+                    const restoreRes = await fetch("/api/dismantles", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(task),
                     });
-                } catch (e: any) {
+                    if (restoreRes.ok) {
+                        setTasks((prev) => [task, ...prev]);
+                        toast("info", `Tugas ${task.customer_name} berhasil dipulihkan.`, {
+                            title: "Dibatalkan",
+                        });
+                    }
+                } catch (e: unknown) {
                     console.error("Gagal mengurungkan:", e);
                 }
             },
         });
 
-        // 3. Eksekusi DELETE ke Supabase di background
+        // 3. Eksekusi DELETE melalui Server API
         try {
-            const { data, error } = await supabase
-                .from("dismantle_tasks")
-                .delete()
-                .eq("id", taskId)
-                .select();
+            const res = await fetch(`/api/dismantles/${encodeURIComponent(taskId)}`, { method: "DELETE" });
+            const json = await res.json();
 
-            if (error || !data || data.length === 0) {
-                // Coba via server API
-                const res = await fetch(`/api/dismantles/${taskId}`, { method: "DELETE" });
-                const json = await res.json();
-
-                if (!res.ok || !json.success) {
-                    // Jika gagal hapus permanen karena RLS, kembalikan data dan beri notifikasi
-                    setTasks((prev) => [task, ...prev]);
-                    toast("error", "Izin RLS DELETE belum aktif di Supabase. Jalankan skrip fix_dismantle_delete_policy.sql di SQL Editor.", {
-                        title: "Gagal Hapus dari Database",
-                        durationMs: 7000,
-                    });
-                }
+            if (!res.ok || !json.success) {
+                setTasks((prev) => [task, ...prev]);
+                toast("error", json.error || "Gagal menghapus data dismantle dari server.", {
+                    title: "Gagal Hapus dari Database",
+                    durationMs: 6000,
+                });
             }
-        } catch (err: any) {
+        } catch (err: unknown) {
             setTasks((prev) => [task, ...prev]);
-            toast("error", err?.message || "Terjadi kesalahan saat menghapus data.", {
+            toast("error", err instanceof Error ? err.message : "Terjadi kesalahan saat menghapus data.", {
                 title: "Gagal Menghapus Data",
             });
         }
     };
 
-    // Update status di Supabase & local state
+    // Update status melalui Server API & local state
     const handleSaveStatus = async (updatedTask: DismantleTask) => {
-        try {
-            await supabase
-                .from("dismantle_tasks")
-                .update({
-                    status: updatedTask.status,
-                    device_type: updatedTask.device_type,
-                    serial_number: updatedTask.serial_number,
-                    mac_address: updatedTask.mac_address,
-                    accessories: updatedTask.accessories,
-                    failure_reason: updatedTask.failure_reason,
-                    technician_name: updatedTask.technician_name,
-                    evidence_photo_url: updatedTask.evidence_photo_url,
-                    completed_at: updatedTask.completed_at,
-                    updated_at: new Date().toISOString(),
-                })
-                .eq("id", updatedTask.id);
-
-            // SINKRONISASI OTOMATIS KE DAFTAR PEKERJAAN (WORK LOGS):
-            // Jika status tugas bukan QUEUE (artinya sudah ada progres: IN_PROGRESS atau COMPLETED),
-            // otomatis dicatat / disinkronkan ke daftar pekerjaan.
-            if (updatedTask.status !== "QUEUE") {
-                const syncResult = await syncDismantleToWorkLogs(updatedTask, supabase);
-                if (syncResult.synced) {
-                    snackbar("info", `Tugas ${updatedTask.customer_name} otomatis tercatat di modul Pekerjaan Lapangan.`);
-                }
-            }
-        } catch (err) {
-            console.warn("Gagal update ke Supabase, menyimpan ke local state:", err);
+        const res = await fetch(`/api/dismantles/${encodeURIComponent(updatedTask.id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                status: updatedTask.status,
+                device_type: updatedTask.device_type,
+                serial_number: updatedTask.serial_number,
+                mac_address: updatedTask.mac_address,
+                accessories: updatedTask.accessories,
+                failure_reason: updatedTask.failure_reason,
+                technician_name: updatedTask.technician_name,
+                evidence_photo_url: updatedTask.evidence_photo_url,
+                completed_at: updatedTask.completed_at,
+            }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json.success) {
+            throw new Error(json.error || "Gagal memperbarui status dismantle.");
         }
 
-        setTasks((prev) => prev.map((t) => (t.id === updatedTask.id ? updatedTask : t)));
+        if (updatedTask.status !== "QUEUE") {
+            snackbar("info", `Tugas ${updatedTask.customer_name} otomatis tersinkron di modul Pekerjaan Lapangan.`);
+        }
+
+        setTasks((prev) => prev.map((t) => (t.id === updatedTask.id ? ((json.data as DismantleTask) || updatedTask) : t)));
     };
 
     // Toggle status serah terima gudang
     const handleToggleHandoverStatus = async (taskId: string, current: boolean) => {
         const nextState = !current;
         try {
-            await supabase
-                .from("dismantle_tasks")
-                .update({ handover_status: nextState, updated_at: new Date().toISOString() })
-                .eq("id", taskId);
+            const res = await fetch(`/api/dismantles/${encodeURIComponent(taskId)}`, {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ handover_status: nextState, syncWorkLogs: false }),
+            });
+            if (!res.ok) {
+                const json = await res.json().catch(() => ({}));
+                toast("error", json.error || "Gagal mengubah status serah terima.");
+                return;
+            }
+            setTasks((prev) =>
+                prev.map((t) => (t.id === taskId ? { ...t, handover_status: nextState } : t))
+            );
         } catch (err) {
             console.warn(err);
         }
-
-        setTasks((prev) =>
-            prev.map((t) => (t.id === taskId ? { ...t, handover_status: nextState } : t))
-        );
     };
 
     // Unique clusters & ODPs
@@ -384,11 +366,10 @@ export default function DismantlesPage() {
                         <button
                             type="button"
                             onClick={() => setActiveTab("LIST")}
-                            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all shrink-0 ${
-                                activeTab === "LIST"
-                                    ? "bg-teal-700 text-white shadow-xs"
-                                    : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
-                            }`}
+                            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all shrink-0 ${activeTab === "LIST"
+                                ? "bg-teal-700 text-white shadow-xs"
+                                : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
+                                }`}
                         >
                             <ListFilter className="h-4 w-4" />
                             <span>Daftar Tugas ({processedTasks.length})</span>
@@ -397,11 +378,10 @@ export default function DismantlesPage() {
                         <button
                             type="button"
                             onClick={() => setActiveTab("MAP")}
-                            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all shrink-0 ${
-                                activeTab === "MAP"
-                                    ? "bg-teal-700 text-white shadow-xs"
-                                    : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
-                            }`}
+                            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all shrink-0 ${activeTab === "MAP"
+                                ? "bg-teal-700 text-white shadow-xs"
+                                : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
+                                }`}
                         >
                             <MapPin className="h-4 w-4" />
                             <span>Peta Cluster GIS</span>
@@ -410,11 +390,10 @@ export default function DismantlesPage() {
                         <button
                             type="button"
                             onClick={() => setActiveTab("HANDOVER")}
-                            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all shrink-0 ${
-                                activeTab === "HANDOVER"
-                                    ? "bg-teal-700 text-white shadow-xs"
-                                    : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
-                            }`}
+                            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all shrink-0 ${activeTab === "HANDOVER"
+                                ? "bg-teal-700 text-white shadow-xs"
+                                : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
+                                }`}
                         >
                             <PackageCheck className="h-4 w-4" />
                             <span>Rekap Gudang ({completedTasks.length})</span>
@@ -509,22 +488,20 @@ export default function DismantlesPage() {
                                         <button
                                             type="button"
                                             onClick={() => setViewMode("compact")}
-                                            className={`px-2.5 py-1.5 text-xs font-bold rounded-lg transition-all ${
-                                                viewMode === "compact"
-                                                    ? "bg-white text-teal-800 shadow-2xs"
-                                                    : "text-slate-600 hover:text-slate-900"
-                                            }`}
+                                            className={`px-2.5 py-1.5 text-xs font-bold rounded-lg transition-all ${viewMode === "compact"
+                                                ? "bg-white text-teal-800 shadow-2xs"
+                                                : "text-slate-600 hover:text-slate-900"
+                                                }`}
                                         >
                                             Tabel Kompak
                                         </button>
                                         <button
                                             type="button"
                                             onClick={() => setViewMode("detailed")}
-                                            className={`px-2.5 py-1.5 text-xs font-bold rounded-lg transition-all ${
-                                                viewMode === "detailed"
-                                                    ? "bg-white text-teal-800 shadow-2xs"
-                                                    : "text-slate-600 hover:text-slate-900"
-                                            }`}
+                                            className={`px-2.5 py-1.5 text-xs font-bold rounded-lg transition-all ${viewMode === "detailed"
+                                                ? "bg-white text-teal-800 shadow-2xs"
+                                                : "text-slate-600 hover:text-slate-900"
+                                                }`}
                                         >
                                             Daftar Detail (Smart Copy)
                                         </button>
@@ -619,17 +596,15 @@ export default function DismantlesPage() {
                                     <button
                                         type="button"
                                         onClick={handleGetLiveLocation}
-                                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all active:scale-95 shadow-2xs ${
-                                            locationActive
-                                                ? "bg-teal-700 text-white"
-                                                : "bg-slate-100 hover:bg-slate-200 text-slate-700"
-                                        }`}
+                                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all active:scale-95 shadow-2xs ${locationActive
+                                            ? "bg-teal-700 text-white"
+                                            : "bg-slate-100 hover:bg-slate-200 text-slate-700"
+                                            }`}
                                         title="Urutkan jarak terdekat dari lokasi teknisi saat ini"
                                     >
                                         <Compass
-                                            className={`h-3.5 w-3.5 ${
-                                                locationActive ? "animate-spin text-teal-300" : ""
-                                            }`}
+                                            className={`h-3.5 w-3.5 ${locationActive ? "animate-spin text-teal-300" : ""
+                                                }`}
                                         />
                                         <span className="hidden sm:inline">
                                             {locationActive ? "GPS Aktif" : "GPS Terdekat"}

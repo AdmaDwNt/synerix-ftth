@@ -70,6 +70,8 @@ const AVAILABLE_ROUTES: RouteOption[] = [
     { label: "Shift & Cuti", route: "/shifts", icon: Calendar },
     { label: "Lembur", route: "/overtime", icon: Clock },
     { label: "Guide Core", route: "/core-guide", icon: Layers },
+    { label: "Catatan & Sheet NOC", route: "/notes", icon: Layers },
+    { label: "Riwayat Tiket Shift", route: "/tickets/history", icon: Clock },
 ];
 
 // ----------------------------------------------------------------------------
@@ -93,6 +95,14 @@ export default function AdminUsersPage() {
     // Modal Konfirmasi Hapus User
     const [userToDelete, setUserToDelete] = useState<ManagedUser | null>(null);
     const [isDeleting, setIsDeleting] = useState(false);
+
+    // Token Ingest Bookmarklet yang baru diterbitkan
+    const [issuedTokenModal, setIssuedTokenModal] = useState<{
+        username: string;
+        token: string;
+        prefix: string;
+    } | null>(null);
+    const [issuingUserId, setIssuingUserId] = useState<string | null>(null);
 
     // Form Tambah User
     const [newUsername, setNewUsername] = useState("");
@@ -307,6 +317,37 @@ export default function AdminUsersPage() {
         }
     };
 
+    const handleIssueIngestToken = async (user: ManagedUser) => {
+        setIssuingUserId(user.id);
+        try {
+            const res = await fetch("/api/admin/ingest-tokens", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    userId: user.id,
+                    label: `Bookmarklet @${user.username}`,
+                    revokeExisting: true,
+                }),
+            });
+            const json = await res.json();
+            if (!res.ok || !json.success || !json.issued) {
+                throw new Error(json.error || "Gagal menerbitkan token ingest.");
+            }
+            setIssuedTokenModal({
+                username: user.username,
+                token: json.issued.token,
+                prefix: json.issued.token_prefix,
+            });
+            notify.snackbar("success", `Token ingest baru diterbitkan untuk @${user.username}.`);
+        } catch (err) {
+            notify.toast("error", err instanceof Error ? err.message : "Gagal menerbitkan token ingest.", {
+                title: "Error Token Ingest",
+            });
+        } finally {
+            setIssuingUserId(null);
+        }
+    };
+
     return (
         <div className="w-full min-h-screen bg-slate-50/50 pb-16 font-sans">
             {/* SYNERIX UNIFIED NOTIFICATION (Toast + Snackbar + Banner) */}
@@ -514,6 +555,18 @@ export default function AdminUsersPage() {
                                             {/* Action Buttons */}
                                             <td className="py-3 px-4 text-right">
                                                 <div className="flex items-center justify-end gap-1">
+                                                    <button
+                                                        onClick={() => handleIssueIngestToken(user)}
+                                                        disabled={issuingUserId === user.id}
+                                                        className="p-2 rounded-xl text-slate-500 hover:text-amber-700 hover:bg-amber-50 active:scale-95 transition-all cursor-pointer disabled:opacity-50"
+                                                        title="Terbitkan Token Bookmarklet Ingest (sxi_)"
+                                                    >
+                                                        {issuingUserId === user.id ? (
+                                                            <Loader2 className="w-4 h-4 animate-spin" />
+                                                        ) : (
+                                                            <Key className="w-4 h-4" />
+                                                        )}
+                                                    </button>
                                                     <button
                                                         onClick={() => handleOpenEdit(user)}
                                                         className="p-2 rounded-xl text-slate-500 hover:text-teal-700 hover:bg-teal-50 active:scale-95 transition-all cursor-pointer"
@@ -870,6 +923,52 @@ export default function AdminUsersPage() {
                                     </button>
                                 </div>
                             </form>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* MODAL HASIL TOKEN INGEST PER-USER */}
+            {issuedTokenModal && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+                    <div className="bg-white rounded-2xl max-w-md w-full p-5 sm:p-6 shadow-2xl border border-slate-200 space-y-4">
+                        <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                            <h3 className="font-bold text-sm text-slate-900 flex items-center gap-2">
+                                <Key className="w-4 h-4 text-teal-700" />
+                                Token Ingest Bookmarklet (@{issuedTokenModal.username})
+                            </h3>
+                            <button
+                                type="button"
+                                onClick={() => setIssuedTokenModal(null)}
+                                className="p-1 rounded-lg text-slate-400 hover:text-slate-700"
+                            >
+                                <X className="w-4 h-4" />
+                            </button>
+                        </div>
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                            Salin token ini sekarang. Demi keamanan, token hanya ditampilkan <strong>satu kali</strong> dan hanya memiliki izin <code className="bg-slate-100 px-1 rounded">dismantle:ingest</code>.
+                        </p>
+                        <div className="p-3 rounded-xl bg-slate-900 text-teal-300 font-mono text-xs break-all select-all">
+                            {issuedTokenModal.token}
+                        </div>
+                        <div className="flex items-center justify-end gap-2">
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    navigator.clipboard.writeText(issuedTokenModal.token);
+                                    notify.snackbar("success", "Token ingest disalin ke clipboard.");
+                                }}
+                                className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold cursor-pointer"
+                            >
+                                Salin Token
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setIssuedTokenModal(null)}
+                                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                            >
+                                Tutup
+                            </button>
                         </div>
                     </div>
                 </div>

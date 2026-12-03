@@ -3,7 +3,6 @@
 import { useState, useEffect, useCallback } from "react";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
-import { createClient } from "@/lib/supabase/client";
 import { getGoogleMapsUrl } from "@/lib/ftth/distance";
 import { resolveDisplayPhone } from "@/lib/utils/phoneHelper";
 import type {
@@ -94,8 +93,6 @@ export default function CustomerDetailPage() {
     const [scraping, setScraping] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
-    const supabase = createClient();
-
     // Bangun struktur CustomerFullData dari hasil scraping Billingnesia
     const buildFromScrapedData = useCallback(
         (scraped: BillingnesiaScrapedData): CustomerFullData => {
@@ -167,13 +164,17 @@ export default function CustomerDetailPage() {
             setLoading(true);
             setError(null);
 
-            // 1. Cek cache lokal di work_logs atau dismantle_tasks jika ada
+            // 1. Cek cache lokal di work_logs via Server API (sesuai hak akses)
             try {
-                const { data: workLogRows } = await supabase
-                    .from("work_logs")
-                    .select("*")
-                    .ilike("case_description", `%${customerId}%`)
-                    .limit(1);
+                const wlRes = await fetch("/api/work-logs");
+                const wlJson = await wlRes.json().catch(() => null);
+                const workLogRows =
+                    wlJson?.success && Array.isArray(wlJson.data)
+                        ? wlJson.data.filter(
+                              (r: { case_description?: string }) =>
+                                  typeof r.case_description === "string" && r.case_description.includes(customerId)
+                          )
+                        : [];
 
                 if (workLogRows && workLogRows.length > 0) {
                     const row = workLogRows[0];
@@ -233,7 +234,7 @@ export default function CustomerDetailPage() {
         };
 
         load();
-    }, [customerId, supabase, buildFromScrapedData]);
+    }, [customerId, buildFromScrapedData]);
 
     if (loading && !customer) {
         return (

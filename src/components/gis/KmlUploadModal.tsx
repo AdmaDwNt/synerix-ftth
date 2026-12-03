@@ -16,7 +16,6 @@ import {
 import { parseKmlKmzFile } from "@/lib/gis/kmlParser";
 import { bulkIngestGisData, IngestProgress } from "@/lib/gis/gisIngestService";
 import { ParsedGisPayload } from "@/lib/types/gis";
-import { createClient } from "@/lib/supabase/client";
 import { formatDistance } from "@/lib/ftth/distance";
 
 interface KmlUploadModalProps {
@@ -26,7 +25,6 @@ interface KmlUploadModalProps {
 }
 
 export default function KmlUploadModal({ isOpen, onClose, onSuccess }: KmlUploadModalProps) {
-    const supabase = createClient();
     const fileInputRef = useRef<HTMLInputElement>(null);
 
     const [isDragging, setIsDragging] = useState(false);
@@ -103,7 +101,7 @@ export default function KmlUploadModal({ isOpen, onClose, onSuccess }: KmlUpload
         };
 
         try {
-            await bulkIngestGisData(supabase, updatedPayload, (prog) => {
+            await bulkIngestGisData(updatedPayload, (prog) => {
                 setProgress(prog);
             });
 

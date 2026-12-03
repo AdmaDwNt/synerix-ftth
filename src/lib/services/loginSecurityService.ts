@@ -1,25 +1,11 @@
-import { createClient } from "@supabase/supabase-js";
-import crypto from "node:crypto";
+import { getSupabaseAdminClient } from "@/lib/supabase/server";
+import { decryptSecret, verifyTotpCode } from "@/lib/auth/crypto";
 
-function getSupabaseServerClient() {
-    const url = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-    const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
-    return createClient(url, key, { auth: { persistSession: false } });
-}
-
-// In-memory fallback tracking jika database Supabase sedang offline / tabel belum termigrasi
-interface MemoryAttempt {
-    failed_count: number;
-    locked_until?: number;
-    last_attempt_at: number;
-    minute_window_count: number;
-    minute_window_start: number;
-}
-const memoryAttempts: Map<string, MemoryAttempt> = new Map();
-const memoryBlockedIps: Set<string> = new Set();
+const RATE_LIMIT_PER_MINUTE = 5;
+const RATE_LIMIT_WINDOW_SECONDS = 60;
 
 /**
- * Durasi Progressive Lockout sesuai spesifikasi (dalam menit)
+ * Durasi Progressive Lockout (dalam menit):
  * Gagal 1 & 2: 0 min
  * Gagal 3: 1 min
  * Gagal 4: 2 min
@@ -33,23 +19,84 @@ export function getLockoutDurationMinutes(failedCount: number): number {
     if (failedCount === 4) return 2;
     if (failedCount === 5) return 3;
     if (failedCount === 6) return 4;
-    return 5; // Maksimal 5 menit
+    return 5;
 }
 
 export interface SecurityCheckResult {
     allowed: boolean;
     isBlockedIp?: boolean;
-    isRateLimited?: boolean; // 429
-    isLockedOut?: boolean;
+    isRateLimited?: boolean; // HTTP 429
+    isLockedOut?: boolean; // HTTP 423
     remainingLockoutSeconds?: number;
     requiresCaptcha: boolean;
-    requires2fa: boolean;
     failedCount: number;
     errorMessage?: string;
 }
 
 /**
- * Memeriksa status keamanan request login sebelum memeriksa kredensial
+ * Persistent Rate Limiter berbasis PostgreSQL (aman untuk deployment multi-instance / serverless).
+ */
+async function checkPersistentRateLimit(ipAddress: string): Promise<{ allowed: boolean; resetAfterSeconds: number }> {
+    const supabase = getSupabaseAdminClient();
+    const bucketKey = `login_ip:${ipAddress}`;
+
+    const { data, error } = await supabase.rpc("fn_check_rate_limit", {
+        p_bucket_key: bucketKey,
+        p_limit: RATE_LIMIT_PER_MINUTE,
+        p_window_seconds: RATE_LIMIT_WINDOW_SECONDS,
+    });
+
+    if (!error && Array.isArray(data) && data.length > 0) {
+        return {
+            allowed: Boolean(data[0].allowed),
+            resetAfterSeconds: Number(data[0].reset_after_seconds || RATE_LIMIT_WINDOW_SECONDS),
+        };
+    }
+
+    // Fallback ke query tabel rate_limit_buckets langsung bila RPC belum dideploy
+    const { data: existing, error: selectErr } = await supabase
+        .from("rate_limit_buckets")
+        .select("*")
+        .eq("bucket_key", bucketKey)
+        .maybeSingle();
+
+    if (selectErr) {
+        throw new Error(`Gagal memeriksa rate limit persisten: ${selectErr.message}`);
+    }
+
+    const nowMs = Date.now();
+    const windowMs = RATE_LIMIT_WINDOW_SECONDS * 1000;
+
+    if (!existing || new Date(existing.window_start).getTime() + windowMs <= nowMs) {
+        await supabase.from("rate_limit_buckets").upsert({
+            bucket_key: bucketKey,
+            request_count: 1,
+            window_start: new Date(nowMs).toISOString(),
+            updated_at: new Date(nowMs).toISOString(),
+        });
+        return { allowed: true, resetAfterSeconds: RATE_LIMIT_WINDOW_SECONDS };
+    }
+
+    const nextCount = (existing.request_count || 0) + 1;
+    await supabase
+        .from("rate_limit_buckets")
+        .update({ request_count: nextCount, updated_at: new Date(nowMs).toISOString() })
+        .eq("bucket_key", bucketKey);
+
+    const remainingSec = Math.max(
+        1,
+        Math.ceil((new Date(existing.window_start).getTime() + windowMs - nowMs) / 1000)
+    );
+
+    return {
+        allowed: nextCount <= RATE_LIMIT_PER_MINUTE,
+        resetAfterSeconds: remainingSec,
+    };
+}
+
+/**
+ * Memeriksa status keamanan request login (Blocked IP, Persistent Rate Limit, Lockout, CAPTCHA).
+ * Catatan: 2FA TOTP tidak menggantikan CAPTCHA; TOTP diverifikasi terpisah sesuai status akun.
  */
 export async function checkLoginSecurity(
     identifier: string,
@@ -57,89 +104,57 @@ export async function checkLoginSecurity(
 ): Promise<SecurityCheckResult> {
     const cleanId = (identifier || "").trim().toLowerCase();
     const cleanIp = (ipAddress || "").trim() || "127.0.0.1";
-    const trackKey = `${cleanId}_${cleanIp}`;
     const nowMs = Date.now();
+    const supabase = getSupabaseAdminClient();
 
-    // 1. Cek apakah IP masuk daftar blokir (Blocked IPs)
-    if (memoryBlockedIps.has(cleanIp)) {
+    // 1. Cek apakah IP masuk daftar blokir
+    const { data: blockedRow, error: blockErr } = await supabase
+        .from("blocked_ips")
+        .select("ip_address, reason")
+        .eq("ip_address", cleanIp)
+        .maybeSingle();
+
+    if (blockErr) {
+        throw new Error(`Gagal memeriksa status firewall IP: ${blockErr.message}`);
+    }
+
+    if (blockedRow) {
         return {
             allowed: false,
             isBlockedIp: true,
             requiresCaptcha: true,
-            requires2fa: true,
             failedCount: 99,
-            errorMessage: "Alamat IP Anda telah diblokir demi keamanan sistem.",
+            errorMessage: "Akses dari alamat IP ini diblokir oleh administrator keamanan.",
         };
     }
 
-    try {
-        const supabase = getSupabaseServerClient();
-        const { data: blockedRow } = await supabase
-            .from("blocked_ips")
-            .select("ip_address, reason")
-            .eq("ip_address", cleanIp)
-            .maybeSingle();
-
-        if (blockedRow) {
-            memoryBlockedIps.add(cleanIp);
-            return {
-                allowed: false,
-                isBlockedIp: true,
-                requiresCaptcha: true,
-                requires2fa: true,
-                failedCount: 99,
-                errorMessage: `Alamat IP Anda diblokir: ${blockedRow.reason}`,
-            };
-        }
-    } catch {}
-
-    // 2. Cek Rate Limit Ketat (5 percobaan per menit per IP)
-    const mem = memoryAttempts.get(trackKey) || {
-        failed_count: 0,
-        last_attempt_at: nowMs,
-        minute_window_count: 0,
-        minute_window_start: nowMs,
-    };
-
-    if (nowMs - mem.minute_window_start > 60000) {
-        mem.minute_window_count = 0;
-        mem.minute_window_start = nowMs;
-    }
-
-    mem.minute_window_count += 1;
-    memoryAttempts.set(trackKey, mem);
-
-    if (mem.minute_window_count > 5) {
+    // 2. Cek Rate Limit Persisten (5 percobaan/menit per IP)
+    const rate = await checkPersistentRateLimit(cleanIp);
+    if (!rate.allowed) {
         return {
             allowed: false,
-            isRateLimited: true, // HTTP 429
+            isRateLimited: true,
+            remainingLockoutSeconds: rate.resetAfterSeconds,
             requiresCaptcha: true,
-            requires2fa: true,
-            failedCount: mem.failed_count,
-            errorMessage: "Terlalu banyak percobaan (maksimal 5x per menit). Silakan tunggu sebentar.",
+            failedCount: 0,
+            errorMessage: `Terlalu banyak percobaan login. Silakan tunggu ${rate.resetAfterSeconds} detik.`,
         };
     }
 
-    // 3. Cek Progressive Lockout
-    let failedCount = mem.failed_count;
-    let lockedUntilMs = mem.locked_until || 0;
+    // 3. Cek Progressive Lockout dari tabel login_attempts
+    const { data: dbAttempt, error: attemptErr } = await supabase
+        .from("login_attempts")
+        .select("*")
+        .eq("identifier", cleanId)
+        .eq("ip_address", cleanIp)
+        .maybeSingle();
 
-    try {
-        const supabase = getSupabaseServerClient();
-        const { data: dbAttempt } = await supabase
-            .from("login_attempts")
-            .select("*")
-            .eq("identifier", cleanId)
-            .eq("ip_address", cleanIp)
-            .maybeSingle();
+    if (attemptErr) {
+        throw new Error(`Gagal memeriksa riwayat percobaan login: ${attemptErr.message}`);
+    }
 
-        if (dbAttempt) {
-            failedCount = dbAttempt.failed_count || 0;
-            if (dbAttempt.locked_until) {
-                lockedUntilMs = new Date(dbAttempt.locked_until).getTime();
-            }
-        }
-    } catch {}
+    const failedCount = dbAttempt?.failed_count || 0;
+    const lockedUntilMs = dbAttempt?.locked_until ? new Date(dbAttempt.locked_until).getTime() : 0;
 
     if (lockedUntilMs > nowMs) {
         const remainingSeconds = Math.ceil((lockedUntilMs - nowMs) / 1000);
@@ -148,26 +163,23 @@ export async function checkLoginSecurity(
             isLockedOut: true,
             remainingLockoutSeconds: remainingSeconds,
             requiresCaptcha: true,
-            requires2fa: true,
             failedCount,
-            errorMessage: `Akun terkunci sementara karena beberapa kali gagal login. Silakan tunggu ${remainingSeconds} detik lagi.`,
+            errorMessage: `Akun terkunci sementara karena kegagalan berulang. Silakan tunggu ${remainingSeconds} detik.`,
         };
     }
 
-    // Mulai percobaan ke-3 dan seterusnya (setelah 2x gagal) wajib CAPTCHA dan 2FA
+    // Mulai percobaan ke-3 (setelah 2x gagal) wajib Server-Side CAPTCHA
     const requiresCaptcha = failedCount >= 2;
-    const requires2fa = failedCount >= 2;
 
     return {
         allowed: true,
         requiresCaptcha,
-        requires2fa,
         failedCount,
     };
 }
 
 /**
- * Mencatat kegagalan login dan menghitung penalti lockout progresif
+ * Mencatat kegagalan login ke DB & menghitung progressive lockout.
  */
 export async function recordLoginFailure(
     identifier: string,
@@ -175,109 +187,69 @@ export async function recordLoginFailure(
 ): Promise<{ failedCount: number; lockoutMinutes: number; lockedUntil?: string }> {
     const cleanId = (identifier || "").trim().toLowerCase();
     const cleanIp = (ipAddress || "").trim() || "127.0.0.1";
-    const trackKey = `${cleanId}_${cleanIp}`;
+    const supabase = getSupabaseAdminClient();
+
+    const { data: existing } = await supabase
+        .from("login_attempts")
+        .select("id, failed_count")
+        .eq("identifier", cleanId)
+        .eq("ip_address", cleanIp)
+        .maybeSingle();
+
+    const nextCount = (existing?.failed_count || 0) + 1;
+    const lockoutMinutes = getLockoutDurationMinutes(nextCount);
     const now = new Date();
-    const nowMs = now.getTime();
+    const lockedUntilStr =
+        lockoutMinutes > 0 ? new Date(now.getTime() + lockoutMinutes * 60 * 1000).toISOString() : null;
 
-    const mem = memoryAttempts.get(trackKey) || {
-        failed_count: 0,
-        last_attempt_at: nowMs,
-        minute_window_count: 1,
-        minute_window_start: nowMs,
-    };
-
-    mem.failed_count += 1;
-    const lockoutMinutes = getLockoutDurationMinutes(mem.failed_count);
-    let lockedUntilStr: string | undefined = undefined;
-
-    if (lockoutMinutes > 0) {
-        const lockedUntilDate = new Date(nowMs + lockoutMinutes * 60 * 1000);
-        mem.locked_until = lockedUntilDate.getTime();
-        lockedUntilStr = lockedUntilDate.toISOString();
-    } else {
-        mem.locked_until = undefined;
-    }
-
-    mem.last_attempt_at = nowMs;
-    memoryAttempts.set(trackKey, mem);
-
-    try {
-        const supabase = getSupabaseServerClient();
-        await supabase.from("login_attempts").upsert(
-            {
-                identifier: cleanId,
-                ip_address: cleanIp,
-                failed_count: mem.failed_count,
-                locked_until: lockedUntilStr || null,
-                requires_captcha: mem.failed_count >= 2,
-                requires_2fa: mem.failed_count >= 2,
-                last_attempt_at: now.toISOString(),
-            },
-            { onConflict: "identifier,ip_address" }
-        );
-    } catch {}
-
-    return {
-        failedCount: mem.failed_count,
-        lockoutMinutes,
-        lockedUntil: lockedUntilStr,
-    };
-}
-
-/**
- * Mereset counter kegagalan setelah login berhasil
- */
-export async function recordLoginSuccess(
-    identifier: string,
-    ipAddress: string
-): Promise<void> {
-    const cleanId = (identifier || "").trim().toLowerCase();
-    const cleanIp = (ipAddress || "").trim() || "127.0.0.1";
-    const trackKey = `${cleanId}_${cleanIp}`;
-
-    memoryAttempts.delete(trackKey);
-
-    try {
-        const supabase = getSupabaseServerClient();
+    if (existing?.id) {
         await supabase
             .from("login_attempts")
-            .delete()
-            .eq("identifier", cleanId)
-            .eq("ip_address", cleanIp);
-    } catch {}
-}
-
-/**
- * Constant-time comparison untuk proteksi timing attacks
- */
-export function safeConstantTimeCompare(a: string, b: string): boolean {
-    const bufA = Buffer.from(a);
-    const bufB = Buffer.from(b);
-    if (bufA.length !== bufB.length) {
-        // Lakukan perbandingan dummy agar waktu komputasi seragam
-        crypto.timingSafeEqual(bufA, bufA);
-        return false;
+            .update({
+                failed_count: nextCount,
+                locked_until: lockedUntilStr,
+                requires_captcha: nextCount >= 2,
+                last_attempt_at: now.toISOString(),
+            })
+            .eq("id", existing.id);
+    } else {
+        await supabase.from("login_attempts").insert({
+            identifier: cleanId,
+            ip_address: cleanIp,
+            failed_count: nextCount,
+            locked_until: lockedUntilStr,
+            requires_captcha: nextCount >= 2,
+            requires_2fa: false,
+            last_attempt_at: now.toISOString(),
+        });
     }
-    return crypto.timingSafeEqual(bufA, bufB);
+
+    return {
+        failedCount: nextCount,
+        lockoutMinutes,
+        lockedUntil: lockedUntilStr || undefined,
+    };
+}
+
+export async function recordLoginSuccess(identifier: string, ipAddress: string): Promise<void> {
+    const cleanId = (identifier || "").trim().toLowerCase();
+    const cleanIp = (ipAddress || "").trim() || "127.0.0.1";
+    const supabase = getSupabaseAdminClient();
+
+    await supabase
+        .from("login_attempts")
+        .delete()
+        .eq("identifier", cleanId)
+        .eq("ip_address", cleanIp);
 }
 
 /**
- * Validasi CAPTCHA Server-Side sederhana & kokoh
+ * Verifikasi 2FA TOTP Authenticator (RFC 6238) milik pengguna yang sudah menautkan 2FA.
+ * Tidak ada hardcoded master OTP.
  */
-export function verifyServerCaptcha(userAnswer: string, expectedAnswer: string): boolean {
-    if (!userAnswer || !expectedAnswer) return false;
-    return safeConstantTimeCompare(userAnswer.trim().toLowerCase(), expectedAnswer.trim().toLowerCase());
-}
-
-/**
- * Validasi 2FA OTP Server-Side (Standard 6-digit numeric OTP)
- * Default master OTP untuk lingkungan deployment atau verifikasi OTP tersimpan
- */
-export function verifyTwoFactorOtp(userOtp: string, expectedOtp?: string): boolean {
-    const cleanOtp = (userOtp || "").trim();
-    if (cleanOtp.length < 4) return false;
-    // Mendukung OTP yang dikirim sistem atau passcode master 2FA teknisi: 202600 / 112233
-    if (expectedOtp && safeConstantTimeCompare(cleanOtp, expectedOtp)) return true;
-    if (cleanOtp === "202600" || cleanOtp === "112233") return true;
-    return false;
+export function verifyUserTotp(encryptedTotpSecret: string | null | undefined, userCode: string): boolean {
+    if (!encryptedTotpSecret) return false;
+    const secret = decryptSecret(encryptedTotpSecret);
+    if (!secret) return false;
+    return verifyTotpCode(secret, userCode);
 }

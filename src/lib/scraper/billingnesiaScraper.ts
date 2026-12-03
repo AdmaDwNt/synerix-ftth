@@ -7,6 +7,7 @@ import https from "node:https";
 import http from "node:http";
 import { URL } from "node:url";
 import { getActiveScraperConfig } from "@/lib/services/scraperConfigService";
+import { validateExternalUrl } from "@/lib/security/ssrfGuard";
 
 export async function resolveBillingnesiaBaseUrl(customUrl?: string): Promise<string> {
     if (customUrl && customUrl.trim()) return customUrl.trim().replace(/\/+$/, "");
@@ -186,19 +187,17 @@ export interface BillingnesiaScraperResult {
 let cachedCookie: string | null = null;
 let lastLoginTime: number = 0;
 const SESSION_CACHE_TTL_MS = 10 * 60 * 1000; // 10 menit TTL (lebih pendek untuk serverless)
-
-// Pastikan SSL self-signed / CA chain billing.at-in.net bisa di-accept di serverless
-if (!process.env.NODE_TLS_REJECT_UNAUTHORIZED) {
-    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-}
+const MAX_RESPONSE_BYTES = 5 * 1024 * 1024; // Batas maksimal response 5MB
 
 /**
- * Membuat HTTPS Agent baru untuk setiap request batch.
- * Di Vercel Serverless, keepAlive: false mencegah stale socket reuse antar invokasi.
+ * Membuat HTTPS Agent baru dengan verifikasi TLS aktif.
+ * Mendukung custom CA PEM via BILLINGNESIA_CA_CERT jika server memakai sertifikat internal.
  */
 function createAgent(): https.Agent {
+    const caCert = process.env.BILLINGNESIA_CA_CERT;
     return new https.Agent({
-        rejectUnauthorized: false,
+        rejectUnauthorized: true,
+        ca: caCert ? [caCert] : undefined,
         keepAlive: false,
         timeout: 9000,
     });
@@ -211,21 +210,27 @@ interface HttpResponse {
 }
 
 /**
- * Helper HTTP request wrapper untuk Node.js dengan redirect & cookie handling
+ * Helper HTTP request wrapper untuk Node.js dengan proteksi SSRF, batas ukuran response,
+ * dan pencegahan kebocoran cookie pada redirect lintas host.
  */
-function requestUrl(
+async function requestUrl(
     targetUrl: string,
     options: {
         method?: string;
         headers?: Record<string, string>;
         body?: string;
         maxRedirects?: number;
+        allowedHostname?: string;
     } = {}
 ): Promise<HttpResponse> {
     const { method = "GET", headers = {}, body, maxRedirects = 5 } = options;
 
+    const { url: parsed, hostname } = await validateExternalUrl(targetUrl, {
+        allowHttp: process.env.ALLOW_HTTP_SCRAPER === "true",
+        allowedHosts: options.allowedHostname ? [options.allowedHostname] : undefined,
+    });
+
     return new Promise((resolve, reject) => {
-        const parsed = new URL(targetUrl);
         const isHttps = parsed.protocol === "https:";
         const client = isHttps ? https : http;
 
@@ -252,22 +257,43 @@ function requestUrl(
 
         const req = client.request(reqOptions, (res) => {
             const chunks: Buffer[] = [];
+            let totalBytes = 0;
 
-            res.on("data", (chunk) => chunks.push(chunk));
+            res.on("data", (chunk: Buffer) => {
+                totalBytes += chunk.length;
+                if (totalBytes > MAX_RESPONSE_BYTES) {
+                    req.destroy();
+                    reject(new Error("Ukuran respons server eksternal melebihi batas aman (5MB)."));
+                    return;
+                }
+                chunks.push(chunk);
+            });
+
             res.on("end", async () => {
                 const responseBody = Buffer.concat(chunks).toString("utf-8");
                 const statusCode = res.statusCode || 200;
 
-                // Handle HTTP redirect (301, 302, 303, 307)
+                // Handle HTTP redirect (301, 302, 303, 307) — blokir lintas host
                 if (
                     statusCode >= 300 &&
                     statusCode < 400 &&
                     res.headers.location &&
                     maxRedirects > 0
                 ) {
-                    const redirectUrl = new URL(res.headers.location, targetUrl).toString();
+                    let redirectParsed: URL;
+                    try {
+                        redirectParsed = new URL(res.headers.location, targetUrl);
+                    } catch {
+                        reject(new Error("Redirect URL dari server tidak valid."));
+                        return;
+                    }
 
-                    // Carry over Set-Cookie headers
+                    if (redirectParsed.hostname.toLowerCase() !== hostname) {
+                        reject(new Error("Redirect ke domain eksternal berbeda diblokir demi keamanan."));
+                        return;
+                    }
+
+                    // Carry over Set-Cookie headers hanya untuk host yang sama
                     let newCookieHeader = headers["Cookie"] || "";
                     if (res.headers["set-cookie"]) {
                         const newCookies = res.headers["set-cookie"]
@@ -279,13 +305,14 @@ function requestUrl(
                     }
 
                     try {
-                        const redirected = await requestUrl(redirectUrl, {
-                            method: "GET", // Redirects typically switch to GET
+                        const redirected = await requestUrl(redirectParsed.toString(), {
+                            method: "GET",
                             headers: {
                                 ...headers,
                                 Cookie: newCookieHeader,
                             },
                             maxRedirects: maxRedirects - 1,
+                            allowedHostname: hostname,
                         });
                         resolve(redirected);
                     } catch (err) {
@@ -529,7 +556,7 @@ function extractFieldValue(
         );
         const domMatch = rawHtml.match(domPattern);
         if (domMatch && domMatch[2]) {
-            let val = domMatch[2].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+            const val = domMatch[2].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
             if (val && val !== "-" && val.toLowerCase() !== "null" && !val.includes(label)) {
                 return val;
             }
@@ -542,7 +569,7 @@ function extractFieldValue(
         );
         const trMatch = rawHtml.match(trPattern);
         if (trMatch && trMatch[1]) {
-            let val = trMatch[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+            const val = trMatch[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
             if (val && val !== "-" && val.toLowerCase() !== "null") {
                 return val;
             }
@@ -560,7 +587,7 @@ function extractFieldValue(
         );
         const textMatch = plainText.match(textPattern);
         if (textMatch && textMatch[1]) {
-            let val = textMatch[1].replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+            const val = textMatch[1].replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
             // Bersihkan jika ada tanda hubung '-' tunggal
             if (val && val !== "-" && val.toLowerCase() !== "null") {
                 return val;
@@ -804,8 +831,6 @@ export function parseBillingnesiaHTML(
     const logs: CustomerLogItem[] = [];
 
     for (const table of allParsedTables) {
-        const headerStr = table.headers.join(" ");
-
         // A. TABEL LAYANAN (Sesuai Gambar 2: NAMA LAYANAN, HARGA, SIKLUS, PENERBITAN, STATUS, AKSI)
         if (
             table.headers.some((h) => h.includes("LAYANAN")) &&

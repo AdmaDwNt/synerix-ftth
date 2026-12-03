@@ -1,4 +1,4 @@
-import { createClient } from "@supabase/supabase-js";
+import { getSupabaseAdminClient } from "@/lib/supabase/server";
 import { logStealthAudit } from "./auditLogService";
 
 export interface StagingItem {
@@ -12,22 +12,17 @@ export interface StagingItem {
     device_type?: string;
     notes?: string;
     staging_status: "NEW" | "DUPLICATE";
+    duplication_reason?: string;
     target_destination?: "DISMANTLE" | "WORK_LOG";
     is_dispatched?: boolean;
     dispatched_at?: string;
-    raw_payload?: Record<string, any>;
+    staged_at?: string;
+    raw_payload?: Record<string, unknown>;
     created_at?: string;
 }
 
-function getSupabaseServerClient() {
-    const url = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-    const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
-    return createClient(url, key, { auth: { persistSession: false } });
-}
-
 /**
- * Standard Rule-Based Parser (Regex & String Parser tanpa AI)
- * Mengekstrak data pelanggan & tiket dari teks Billingnesia, format tabel, atau teks bebas
+ * Standard Rule-Based Parser (Regex & String Parser tanpa AI).
  */
 export function parseRawBillingnesiaText(text: string): Omit<StagingItem, "id" | "staging_status">[] {
     const trimmed = (text || "").trim();
@@ -41,9 +36,8 @@ export function parseRawBillingnesiaText(text: string): Omit<StagingItem, "id" |
     const custIdRegex = /(?:ID|CID|CUST)[-_:\s]*([0-9]{6,16})/i;
     const odpRegex = /ODP[-_/\s]*[A-Z0-9-]+/i;
 
-    // Pola 1: Baris-baris terpisah Tab / Pipe (Tabel Billingnesia copas)
     for (const line of lines) {
-        if (/^(#|no|nomor|id tiket|pelanggan|nama)/i.test(line)) continue; // Header tabel
+        if (/^(#|no|nomor|id tiket|pelanggan|nama)/i.test(line)) continue;
 
         if (line.includes("\t") || line.includes("|")) {
             const parts = line.split(/[\t|]/).map((p) => p.trim()).filter(Boolean);
@@ -69,12 +63,10 @@ export function parseRawBillingnesiaText(text: string): Omit<StagingItem, "id" |
                     notes,
                     raw_payload: { raw_line: line },
                 });
-                continue;
             }
         }
     }
 
-    // Pola 2: Format blok terstruktur (1. ..., 2. ...) atau Chat WA
     if (results.length === 0) {
         const blocks = trimmed.split(/(?=(?:^\s*\d+[\.\)]|^\s*[-*•]\s*TKT|^\s*Tiket\s*:))/gim);
         for (const block of blocks) {
@@ -86,7 +78,6 @@ export function parseRawBillingnesiaText(text: string): Omit<StagingItem, "id" |
             const custIdMatch = blockTrim.match(custIdRegex);
             const odpMatch = blockTrim.match(odpRegex);
 
-            // Ekstrak nama
             let name = "";
             const nameMatch = blockTrim.match(/(?:Nama|Pelanggan|Cust)\s*[:=-]\s*([^\n\r,;|]+)/i);
             if (nameMatch) {
@@ -96,7 +87,6 @@ export function parseRawBillingnesiaText(text: string): Omit<StagingItem, "id" |
                 name = firstLine.split(/[-|–,]/)[0]?.trim() || "Pelanggan";
             }
 
-            // Ekstrak alamat
             let address = "";
             const addrMatch = blockTrim.match(/(?:Alamat|Lokasi|Almt)\s*[:=-]\s*([^\n\r;|]+)/i);
             if (addrMatch) {
@@ -106,7 +96,6 @@ export function parseRawBillingnesiaText(text: string): Omit<StagingItem, "id" |
                 if (addrLine) address = addrLine.trim().replace(/^(?:alamat|lokasi)\s*[:=-]\s*/i, "");
             }
 
-            // Ekstrak kendala/catatan
             let notes = "Penarikan Perangkat / Selesai Langganan";
             const notesMatch = blockTrim.match(/(?:Ket|Keterangan|Alasan|Kendala)\s*[:=-]\s*([^\n\r]+)/i);
             if (notesMatch) notes = notesMatch[1].trim();
@@ -133,215 +122,259 @@ export function parseRawBillingnesiaText(text: string): Omit<StagingItem, "id" |
 }
 
 /**
- * Pengecekan Duplikasi terhadap Database (dismantle_tasks & work_logs)
+ * Pengecekan Duplikasi terhadap Database (dismantle_tasks & work_logs) lalu menyimpan ke scraper_staging.
+ * Tidak mengembalikan fake success jika DB gagal.
  */
 export async function checkDuplicationAndStage(
     items: Omit<StagingItem, "id" | "staging_status">[]
 ): Promise<StagingItem[]> {
     if (items.length === 0) return [];
 
-    const supabase = getSupabaseServerClient();
+    const supabase = getSupabaseAdminClient();
     const customerIds = items.map((i) => i.customer_id).filter(Boolean);
     const ticketIds = items.map((i) => i.ticket_id).filter(Boolean) as string[];
 
-    // 1. Cek di dismantle_tasks
-    let existingDismantleCustIds = new Set<string>();
-    let existingDismantleTicketIds = new Set<string>();
+    const existingDismantleCustIds = new Set<string>();
+    const existingDismantleTicketIds = new Set<string>();
 
-    try {
-        if (customerIds.length > 0) {
-            const { data } = await supabase
-                .from("dismantle_tasks")
-                .select("customer_id, ticket_id")
-                .in("customer_id", customerIds);
-            if (data) {
-                data.forEach((r) => {
-                    if (r.customer_id) existingDismantleCustIds.add(String(r.customer_id).trim());
-                    if (r.ticket_id) existingDismantleTicketIds.add(String(r.ticket_id).trim().toUpperCase());
-                });
-            }
-        }
-
-        if (ticketIds.length > 0) {
-            const { data } = await supabase
-                .from("dismantle_tasks")
-                .select("customer_id, ticket_id")
-                .in("ticket_id", ticketIds);
-            if (data) {
-                data.forEach((r) => {
-                    if (r.customer_id) existingDismantleCustIds.add(String(r.customer_id).trim());
-                    if (r.ticket_id) existingDismantleTicketIds.add(String(r.ticket_id).trim().toUpperCase());
-                });
-            }
-        }
-    } catch (e) {
-        console.warn("Gagal cek duplikasi dismantle:", e);
+    if (customerIds.length > 0) {
+        const { data, error } = await supabase
+            .from("dismantle_tasks")
+            .select("customer_id, ticket_id")
+            .in("customer_id", customerIds);
+        if (error) throw new Error(`Gagal memeriksa duplikasi pelanggan: ${error.message}`);
+        data?.forEach((r) => {
+            if (r.customer_id) existingDismantleCustIds.add(String(r.customer_id).trim());
+            if (r.ticket_id) existingDismantleTicketIds.add(String(r.ticket_id).trim().toUpperCase());
+        });
     }
 
-    // 2. Beri label NEW vs DUPLICATE
-    const stagedResults: StagingItem[] = items.map((item) => {
+    if (ticketIds.length > 0) {
+        const { data, error } = await supabase
+            .from("dismantle_tasks")
+            .select("customer_id, ticket_id")
+            .in("ticket_id", ticketIds);
+        if (error) throw new Error(`Gagal memeriksa duplikasi tiket: ${error.message}`);
+        data?.forEach((r) => {
+            if (r.customer_id) existingDismantleCustIds.add(String(r.customer_id).trim());
+            if (r.ticket_id) existingDismantleTicketIds.add(String(r.ticket_id).trim().toUpperCase());
+        });
+    }
+
+    const nowIso = new Date().toISOString();
+    const stagedPayloads = items.map((item) => {
         const isDupeCust = existingDismantleCustIds.has(String(item.customer_id).trim());
-        const isDupeTkt = item.ticket_id ? existingDismantleTicketIds.has(String(item.ticket_id).trim().toUpperCase()) : false;
+        const isDupeTkt = item.ticket_id
+            ? existingDismantleTicketIds.has(String(item.ticket_id).trim().toUpperCase())
+            : false;
         const isDuplicate = isDupeCust || isDupeTkt;
 
         return {
             ...item,
-            staging_status: isDuplicate ? "DUPLICATE" : "NEW",
+            staging_status: isDuplicate ? ("DUPLICATE" as const) : ("NEW" as const),
+            duplication_reason: isDupeTkt
+                ? "Nomor tiket sudah ada di dismantle_tasks"
+                : isDupeCust
+                ? "ID Pelanggan sudah ada di dismantle_tasks"
+                : undefined,
             is_dispatched: false,
+            staged_at: nowIso,
         };
     });
 
-    // 3. Simpan ke tabel scraper_staging
-    try {
-        const { data, error } = await supabase.from("scraper_staging").insert(stagedResults).select();
-        if (data && !error) {
-            return data as StagingItem[];
-        }
-    } catch (err) {
-        console.warn("Gagal simpan ke scraper_staging DB:", err);
+    const { data, error } = await supabase.from("scraper_staging").insert(stagedPayloads).select();
+    if (error || !data) {
+        throw new Error(`Gagal menyimpan data staging ke database: ${error?.message || "Unknown error"}`);
     }
 
-    return stagedResults;
+    return data as StagingItem[];
 }
 
 /**
- * Mengirimkan data terpilih dari Staging ke Tujuan (DISMANTLE atau WORK_LOG)
+ * Mengirimkan data terpilih dari Staging ke Tujuan (DISMANTLE atau WORK_LOG) dengan error check nyata.
  */
 export async function dispatchStagingItems(
     stagingIds: string[],
     destination: "DISMANTLE" | "WORK_LOG",
-    username: string = "SUPERADMIN"
+    actor: { id: string; username: string }
 ): Promise<{ success: boolean; dispatchedCount: number; error?: string }> {
     if (stagingIds.length === 0) return { success: true, dispatchedCount: 0 };
 
-    const supabase = getSupabaseServerClient();
-    try {
-        // Ambil data staging
-        const { data: stagedItems, error: fetchErr } = await supabase
-            .from("scraper_staging")
-            .select("*")
-            .in("id", stagingIds);
+    const supabase = getSupabaseAdminClient();
+    const { data: stagedItems, error: fetchErr } = await supabase
+        .from("scraper_staging")
+        .select("*")
+        .in("id", stagingIds);
 
-        if (fetchErr || !stagedItems || stagedItems.length === 0) {
-            return { success: false, dispatchedCount: 0, error: "Data staging tidak ditemukan." };
-        }
+    if (fetchErr) {
+        return { success: false, dispatchedCount: 0, error: `Gagal membaca staging: ${fetchErr.message}` };
+    }
 
-        let dispatchedCount = 0;
+    if (!stagedItems || stagedItems.length === 0) {
+        return { success: false, dispatchedCount: 0, error: "Data staging tidak ditemukan." };
+    }
 
-        if (destination === "DISMANTLE") {
-            for (const item of stagedItems) {
-                await supabase.from("dismantle_tasks").upsert(
-                    {
-                        ticket_id: item.ticket_id || `TKT${Date.now().toString().slice(-8)}`,
-                        customer_id: item.customer_id,
-                        customer_name: item.customer_name,
-                        phone_number: item.phone_number,
-                        address: item.address || "Area Pelanggan",
-                        cluster_name: item.cluster_name || "AREA-OPERASIONAL",
-                        device_type: item.device_type || "ONT + Adaptor",
-                        status: "QUEUE",
-                        failure_reason: item.notes,
-                        updated_at: new Date().toISOString(),
-                    },
-                    { onConflict: "customer_id" }
-                );
-                dispatchedCount++;
+    let dispatchedCount = 0;
+    const dispatchedIds: string[] = [];
+
+    if (destination === "DISMANTLE") {
+        for (const item of stagedItems) {
+            const ticketId = item.ticket_id || `TKT${Date.now().toString().slice(-8)}`;
+            const baseFields = {
+                ticket_id: ticketId,
+                customer_id: item.customer_id,
+                customer_name: item.customer_name,
+                phone_number: item.phone_number || null,
+                address: item.address || "Area Pelanggan",
+                cluster_name: item.cluster_name || "AREA-OPERASIONAL",
+                device_type: item.device_type || "ONT + Adaptor",
+                failure_reason: item.notes || null,
+                updated_at: new Date().toISOString(),
+            };
+
+            let existingId: string | undefined;
+            const { data: byTicket } = await supabase
+                .from("dismantle_tasks")
+                .select("id")
+                .eq("ticket_id", ticketId)
+                .limit(1)
+                .maybeSingle();
+
+            if (byTicket?.id) {
+                existingId = byTicket.id;
+            } else {
+                const { data: byCust } = await supabase
+                    .from("dismantle_tasks")
+                    .select("id")
+                    .eq("customer_id", item.customer_id)
+                    .limit(1)
+                    .maybeSingle();
+                existingId = byCust?.id;
             }
-        } else if (destination === "WORK_LOG") {
-            for (const item of stagedItems) {
-                await supabase.from("work_logs").insert([
+
+            if (existingId) {
+                // Jangan menimpa status progres teknisi yang sudah berjalan saat update
+                const { error: updErr } = await supabase
+                    .from("dismantle_tasks")
+                    .update(baseFields)
+                    .eq("id", existingId);
+                if (updErr) {
+                    return { success: false, dispatchedCount, error: `Gagal update dismantle: ${updErr.message}` };
+                }
+            } else {
+                const { error: insErr } = await supabase.from("dismantle_tasks").insert([
                     {
-                        ticket_id: item.ticket_id || `WL-${Date.now().toString().slice(-6)}`,
-                        customer_name: item.customer_name,
-                        work_type: "DISMANTLE / PERBAIKAN",
-                        description: item.notes || `Penarikan perangkat pelanggan ID ${item.customer_id}`,
-                        status: "SELESAI",
-                        created_by_username: username,
-                        created_at: new Date().toISOString(),
+                        ...baseFields,
+                        latitude: -7.4243,
+                        longitude: 109.2301,
+                        status: "QUEUE",
                     },
                 ]);
-                dispatchedCount++;
+                if (insErr) {
+                    return { success: false, dispatchedCount, error: `Gagal insert dismantle: ${insErr.message}` };
+                }
             }
+
+            dispatchedCount++;
+            dispatchedIds.push(item.id);
         }
-
-        // Tandai sebagai dispatched di tabel scraper_staging
-        await supabase
-            .from("scraper_staging")
-            .update({
-                is_dispatched: true,
-                dispatched_at: new Date().toISOString(),
-                target_destination: destination,
-            })
-            .in("id", stagingIds);
-
-        // Catat Audit Trail
-        await logStealthAudit({
-            username,
-            action_type: "DISPATCH_STAGING",
-            target_id: destination,
-            category: "DATA_ACTIVITY",
-            risk_level: "INFO",
-            details: {
-                destination,
-                stagingIds,
-                count: dispatchedCount,
-            },
-        });
-
-        return { success: true, dispatchedCount };
-    } catch (err: any) {
-        console.error("Gagal mendistribusikan data staging:", err);
-        return { success: false, dispatchedCount: 0, error: err?.message || "Gagal proses staging." };
+    } else if (destination === "WORK_LOG") {
+        for (const item of stagedItems) {
+            const { error: wlErr } = await supabase.from("work_logs").insert([
+                {
+                    id: crypto.randomUUID(),
+                    title: item.customer_name,
+                    category: "DISMANTLE",
+                    case_description: item.notes || `Penarikan perangkat pelanggan ID ${item.customer_id}`,
+                    resolution: "",
+                    status: "PENDING",
+                    user_id: actor.id,
+                    created_by_username: actor.username,
+                    related_ticket_id: item.ticket_id || null,
+                    created_at: new Date().toISOString(),
+                },
+            ]);
+            if (wlErr) {
+                return { success: false, dispatchedCount, error: `Gagal insert work log: ${wlErr.message}` };
+            }
+            dispatchedCount++;
+            dispatchedIds.push(item.id);
+        }
     }
+
+    const { error: markErr } = await supabase
+        .from("scraper_staging")
+        .update({
+            is_dispatched: true,
+            dispatched_at: new Date().toISOString(),
+            target_destination: destination,
+        })
+        .in("id", dispatchedIds);
+
+    if (markErr) {
+        return { success: false, dispatchedCount, error: `Data terkirim tetapi gagal menandai staging: ${markErr.message}` };
+    }
+
+    await logStealthAudit({
+        user_id: actor.id,
+        username: actor.username,
+        action_type: "DISPATCH_STAGING",
+        target_id: destination,
+        category: "DATA_ACTIVITY",
+        risk_level: "INFO",
+        details: {
+            destination,
+            stagingIds: dispatchedIds,
+            count: dispatchedCount,
+        },
+        strict: true,
+    });
+
+    return { success: true, dispatchedCount };
 }
 
-/**
- * Mengambil daftar data antrean staging yang belum di-dispatch
- */
-export async function getStagingItems(statusFilter: "ALL" | "BARU" | "DUPLIKAT" = "ALL") {
-    try {
-        const supabase = getSupabaseServerClient();
-        let query = supabase
-            .from("scraper_staging")
-            .select("*")
-            .eq("is_dispatched", false)
-            .order("staged_at", { ascending: false });
+export async function getStagingItems(statusFilter: "ALL" | "BARU" | "DUPLIKAT" | "NEW" | "DUPLICATE" | "DISPATCHED" = "ALL") {
+    const supabase = getSupabaseAdminClient();
+    let query = supabase
+        .from("scraper_staging")
+        .select("*")
+        .order("created_at", { ascending: false });
 
-        if (statusFilter !== "ALL") {
-            query = query.eq("staging_status", statusFilter);
+    if (statusFilter === "DISPATCHED") {
+        query = query.eq("is_dispatched", true);
+    } else {
+        query = query.eq("is_dispatched", false);
+        if (statusFilter === "BARU" || statusFilter === "NEW") {
+            query = query.eq("staging_status", "NEW");
+        } else if (statusFilter === "DUPLIKAT" || statusFilter === "DUPLICATE") {
+            query = query.eq("staging_status", "DUPLICATE");
         }
-
-        const { data, error } = await query;
-        if (error) throw error;
-
-        return (data || []).map((row: any) => ({
-            id: row.id,
-            ticket_no: row.ticket_id,
-            customer_id: row.customer_id,
-            customer_name: row.customer_name,
-            address: row.address,
-            phone: row.phone_number,
-            status: row.staging_status || "BARU",
-            staged_at: row.staged_at || row.created_at,
-            duplication_status: row.staging_status || "BARU",
-            duplication_reason: row.duplication_reason,
-        }));
-    } catch (err) {
-        console.warn("Gagal memuat staging items dari db:", err);
-        return [];
     }
+
+    const { data, error } = await query;
+    if (error) {
+        throw new Error(`Gagal memuat staging items dari database: ${error.message}`);
+    }
+
+    return (data || []).map((row) => ({
+        id: row.id,
+        ticket_no: row.ticket_id,
+        customer_id: row.customer_id,
+        customer_name: row.customer_name,
+        address: row.address,
+        phone: row.phone_number,
+        status: row.staging_status || "NEW",
+        staged_at: row.staged_at || row.created_at,
+        duplication_status: row.staging_status === "DUPLICATE" ? ("DUPLIKAT" as const) : ("BARU" as const),
+        duplication_reason: row.duplication_reason || undefined,
+    }));
 }
 
-/**
- * Menghapus data dari antrean staging
- */
 export async function deleteStagingItem(id: string) {
-    try {
-        const supabase = getSupabaseServerClient();
-        const { error } = await supabase.from("scraper_staging").delete().eq("id", id);
-        if (error) throw error;
-        return { success: true };
-    } catch (err: any) {
-        return { success: false, error: err?.message || "Gagal menghapus item staging." };
+    const supabase = getSupabaseAdminClient();
+    const { error } = await supabase.from("scraper_staging").delete().eq("id", id);
+    if (error) {
+        throw new Error(`Gagal menghapus item staging: ${error.message}`);
     }
+    return { success: true };
 }

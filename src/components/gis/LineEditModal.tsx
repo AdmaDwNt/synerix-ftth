@@ -13,7 +13,6 @@ import {
 } from "lucide-react";
 import { NetworkLine, CableType, LineStatus, InstallationType, KmlLayer } from "@/lib/types/gis";
 import CustomSelect, { SelectOption } from "@/components/ui/CustomSelect";
-import { SupabaseClient } from "@supabase/supabase-js";
 import { formatDistance } from "@/lib/ftth/distance";
 
 interface LineEditModalProps {
@@ -21,7 +20,6 @@ interface LineEditModalProps {
     onClose: () => void;
     line: NetworkLine | null;
     layers: KmlLayer[];
-    supabase: SupabaseClient;
     onSaved: (updatedLine: NetworkLine) => void;
     onDeleted: (lineId: string) => void;
 }
@@ -31,7 +29,6 @@ export default function LineEditModal({
     onClose,
     line,
     layers,
-    supabase,
     onSaved,
     onDeleted,
 }: LineEditModalProps) {
@@ -102,25 +99,18 @@ export default function LineEditModal({
         };
 
         try {
-            const { data, error } = await supabase
-                .from("network_lines")
-                .update(updatedData)
-                .eq("id", line.id)
-                .select()
-                .single();
-
-            if (error) throw error;
-
-            // Catat audit log
-            await supabase.from("gis_audit_logs").insert({
-                entity_type: "LINE",
-                entity_id: line.id,
-                entity_name: name.trim(),
-                action: "UPDATE",
-                changes_summary: updatedData,
+            const res = await fetch("/api/gis", {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "update_line", id: line.id, payload: updatedData }),
             });
+            const json = await res.json();
 
-            onSaved(data as NetworkLine);
+            if (!res.ok || !json.success || !json.data) {
+                throw new Error(json.error || "Gagal memperbarui jalur kabel.");
+            }
+
+            onSaved(json.data as NetworkLine);
             onClose();
         } catch (err: any) {
             console.error("Gagal update kabel:", err);
@@ -137,15 +127,13 @@ export default function LineEditModal({
 
         setDeleting(true);
         try {
-            const { error } = await supabase.from("network_lines").delete().eq("id", line.id);
-            if (error) throw error;
-
-            await supabase.from("gis_audit_logs").insert({
-                entity_type: "LINE",
-                entity_id: line.id,
-                entity_name: line.name,
-                action: "DELETE",
+            const res = await fetch(`/api/gis?entity=line&id=${encodeURIComponent(line.id)}`, {
+                method: "DELETE",
             });
+            const json = await res.json();
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || "Gagal menghapus jalur kabel.");
+            }
 
             onDeleted(line.id);
             onClose();

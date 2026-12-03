@@ -2,26 +2,25 @@
  * ============================================================================
  * MODUL       : Manajemen Pengguna (Superadmin API)
  * FILE        : src/app/api/admin/users/route.ts
- * DESKRIPSI   : API Route khusus Superadmin untuk CRUD pengguna: melihat daftar,
- *               menambah teknisi baru, mengubah role, toggle aktif/nonaktif,
- *               reset password, dan mengatur hak akses rute menu.
+ * DESKRIPSI   : API Route khusus Superadmin untuk CRUD pengguna dengan proteksi
+ *               last-Superadmin, sanitasi audit log, dan pencabutan sesi aktif.
  * ============================================================================
  */
 
-// ----------------------------------------------------------------------------
-// BAGIAN 1: IMPORT & DEPENDENCIES
-// ----------------------------------------------------------------------------
 import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@supabase/supabase-js";
-import { requireAuth, recordStealthAuditLog, UserRole } from "@/lib/auth/session";
-import { encryptPassword } from "@/lib/auth/crypto";
+import { getSupabaseAdminClient } from "@/lib/supabase/server";
+import {
+    requireApiAuth,
+    recordStealthAuditLog,
+    revokeUserSessions,
+    scrubSensitiveDetails,
+    UserRole,
+} from "@/lib/auth/session";
+import { hashToken } from "@/lib/auth/crypto";
 
-// ----------------------------------------------------------------------------
-// BAGIAN 2: DEFINISI TIPE & INTERFACE (TYPESCRIPT CONTRACT)
-// ----------------------------------------------------------------------------
 interface CreateUserPayload {
     username: string;
-    password: string;
+    password?: string;
     full_name: string;
     role?: UserRole;
     allowed_routes?: string[];
@@ -34,38 +33,23 @@ interface UpdateUserPayload {
     is_active?: boolean;
     allowed_routes?: string[];
     new_password?: string;
+    reset_totp?: boolean;
 }
 
-// ----------------------------------------------------------------------------
-// BAGIAN 3: KONSTANTA & KONFIGURASI
-// ----------------------------------------------------------------------------
 export const dynamic = "force-dynamic";
 
-function getSupabaseServerClient() {
-    const url = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-    const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
-    return createClient(url, key, { auth: { persistSession: false } });
-}
-
-// ----------------------------------------------------------------------------
-// BAGIAN 4: LOGIKA UTAMA (CORE BUSINESS LOGIC - CRUD)
-// ----------------------------------------------------------------------------
-
-/**
- * GET: Mengambil daftar seluruh pengguna terdaftar (Khusus Superadmin)
- */
 export async function GET() {
     try {
-        const auth = await requireAuth("superadmin");
-        const supabase = getSupabaseServerClient();
+        const { auth, errorResponse } = await requireApiAuth({ role: "superadmin" });
+        if (errorResponse) return errorResponse;
 
+        const supabase = getSupabaseAdminClient();
         const { data: users, error } = await supabase
             .from("synerix_users")
-            .select("id, username, full_name, role, is_active, allowed_routes, last_login_at, created_at, updated_at")
+            .select("id, username, full_name, role, is_active, allowed_routes, totp_enabled, last_login_at, created_at, updated_at")
             .order("created_at", { ascending: false });
 
         if (error) {
-            console.error("Gagal mengambil data users:", error);
             return NextResponse.json({ success: false, error: error.message }, { status: 500 });
         }
 
@@ -76,22 +60,19 @@ export async function GET() {
         });
     } catch (err) {
         return NextResponse.json(
-            { success: false, error: err instanceof Error ? err.message : "Akses ditolak." },
-            { status: 403 }
+            { success: false, error: err instanceof Error ? err.message : "Gagal memuat data pengguna." },
+            { status: 500 }
         );
     }
 }
 
-/**
- * POST: Menambahkan teknisi / pengguna baru oleh Superadmin
- */
 export async function POST(req: NextRequest) {
     try {
-        const auth = await requireAuth("superadmin");
-        const body: CreateUserPayload = await req.json();
+        const { auth, errorResponse } = await requireApiAuth({ role: "superadmin" });
+        if (errorResponse) return errorResponse;
 
+        const body: CreateUserPayload = await req.json();
         const rawUsername = (body.username || "").trim();
-        const rawPassword = (body.password || "").trim();
         const rawFullName = (body.full_name || "").trim();
         const assignedRole: UserRole = body.role || "technician";
         const allowedRoutes = body.allowed_routes || [
@@ -102,17 +83,20 @@ export async function POST(req: NextRequest) {
             "/shifts",
         ];
 
-        if (!rawUsername || !rawPassword || !rawFullName) {
+        if (!rawUsername || !rawFullName) {
             return NextResponse.json(
-                { success: false, error: "Username, password, dan nama lengkap wajib diisi." },
+                { success: false, error: "Username dan nama lengkap wajib diisi." },
                 { status: 400 }
             );
         }
 
-        const normalizedUsername = rawUsername.toLowerCase();
-        const supabase = getSupabaseServerClient();
+        if (!["superadmin", "technician", "viewer"].includes(assignedRole)) {
+            return NextResponse.json({ success: false, error: "Role tidak valid." }, { status: 400 });
+        }
 
-        // 1. Cek apakah username sudah ada
+        const normalizedUsername = rawUsername.toLowerCase();
+        const supabase = getSupabaseAdminClient();
+
         const { data: existing } = await supabase
             .from("synerix_users")
             .select("id")
@@ -126,36 +110,37 @@ export async function POST(req: NextRequest) {
             );
         }
 
-        // 2. Simpan user baru dengan enkripsi password AES-256
+        // Tidak menyimpan password Billingnesia plaintext/reversible; autentikasi tetap via Billingnesia saat login
         const { data: newUser, error: insertErr } = await supabase
             .from("synerix_users")
             .insert({
                 username: normalizedUsername,
-                encrypted_billing_password: encryptPassword(rawPassword),
+                encrypted_billing_password: body.password ? hashToken(body.password) : null,
                 full_name: rawFullName,
                 role: assignedRole,
                 is_active: true,
                 allowed_routes: allowedRoutes,
             })
-            .select("id, username, full_name, role, is_active, allowed_routes, created_at")
+            .select("id, username, full_name, role, is_active, allowed_routes, totp_enabled, created_at")
             .single();
 
         if (insertErr || !newUser) {
-            console.error("Gagal menambahkan user:", insertErr);
             return NextResponse.json(
                 { success: false, error: insertErr?.message || "Gagal menyimpan pengguna baru." },
                 { status: 500 }
             );
         }
 
-        // 3. Catat Stealth Audit Log
-        recordStealthAuditLog({
+        await recordStealthAuditLog({
             userId: auth.user.id,
             username: auth.user.username,
             actionType: "ADD_USER",
             targetId: newUser.id,
-            details: { created_username: newUser.username, role: newUser.role },
-        }).catch(() => {});
+            category: "AUTH_SESSION",
+            riskLevel: "INFO",
+            details: { created_username: newUser.username, role: newUser.role, allowed_routes: allowedRoutes },
+            strict: true,
+        });
 
         return NextResponse.json({
             success: true,
@@ -164,30 +149,63 @@ export async function POST(req: NextRequest) {
         });
     } catch (err) {
         return NextResponse.json(
-            { success: false, error: err instanceof Error ? err.message : "Akses ditolak." },
-            { status: 403 }
+            { success: false, error: err instanceof Error ? err.message : "Gagal menambahkan pengguna." },
+            { status: 500 }
         );
     }
 }
 
-/**
- * PATCH: Mengubah data pengguna (role, status aktif, hak akses, atau password)
- */
 export async function PATCH(req: NextRequest) {
     try {
-        const auth = await requireAuth("superadmin");
-        const body: UpdateUserPayload = await req.json();
+        const { auth, errorResponse } = await requireApiAuth({ role: "superadmin" });
+        if (errorResponse) return errorResponse;
 
+        const body: UpdateUserPayload = await req.json();
         if (!body.id) {
+            return NextResponse.json({ success: false, error: "ID pengguna wajib disertakan." }, { status: 400 });
+        }
+
+        const supabase = getSupabaseAdminClient();
+        const { data: targetUser, error: fetchErr } = await supabase
+            .from("synerix_users")
+            .select("id, username, role, is_active")
+            .eq("id", body.id)
+            .maybeSingle();
+
+        if (fetchErr || !targetUser) {
+            return NextResponse.json({ success: false, error: "Pengguna tidak ditemukan." }, { status: 404 });
+        }
+
+        if (body.id === auth.user.id && body.is_active === false) {
             return NextResponse.json(
-                { success: false, error: "ID pengguna wajib disertakan." },
+                { success: false, error: "Anda tidak dapat menonaktifkan akun Anda sendiri." },
                 { status: 400 }
             );
         }
 
-        const supabase = getSupabaseServerClient();
+        // Proteksi Superadmin terakhir agar sistem tidak kehilangan seluruh admin
+        const isDemotingSuperadmin =
+            targetUser.role === "superadmin" &&
+            ((body.role !== undefined && body.role !== "superadmin") || body.is_active === false);
 
-        // Siapkan field yang akan diperbarui
+        if (isDemotingSuperadmin) {
+            const { count: activeAdmins } = await supabase
+                .from("synerix_users")
+                .select("*", { count: "exact", head: true })
+                .eq("role", "superadmin")
+                .eq("is_active", true);
+
+            if ((activeAdmins || 0) <= 1) {
+                return NextResponse.json(
+                    {
+                        success: false,
+                        error: "Tidak dapat menurunkan role atau menonaktifkan Superadmin terakhir yang aktif.",
+                    },
+                    { status: 400 }
+                );
+            }
+        }
+
         const updates: Record<string, unknown> = {
             updated_at: new Date().toISOString(),
         };
@@ -196,37 +214,43 @@ export async function PATCH(req: NextRequest) {
         if (body.role !== undefined) updates.role = body.role;
         if (body.is_active !== undefined) updates.is_active = body.is_active;
         if (body.allowed_routes !== undefined) updates.allowed_routes = body.allowed_routes;
-        if (body.new_password && body.new_password.trim()) {
-            updates.encrypted_billing_password = encryptPassword(body.new_password.trim());
-        }
-
-        // Jangan izinkan superadmin menonaktifkan dirinya sendiri
-        if (body.id === auth.user.id && body.is_active === false) {
-            return NextResponse.json(
-                { success: false, error: "Anda tidak dapat menonaktifkan akun Anda sendiri." },
-                { status: 400 }
-            );
+        if (body.reset_totp) {
+            updates.totp_enabled = false;
+            updates.totp_secret_encrypted = null;
         }
 
         const { data: updatedUser, error: updateErr } = await supabase
             .from("synerix_users")
             .update(updates)
             .eq("id", body.id)
-            .select("id, username, full_name, role, is_active, allowed_routes, updated_at")
+            .select("id, username, full_name, role, is_active, allowed_routes, totp_enabled, updated_at")
             .single();
 
         if (updateErr) {
             return NextResponse.json({ success: false, error: updateErr.message }, { status: 500 });
         }
 
-        // Catat Stealth Audit Log
-        recordStealthAuditLog({
+        // Cabut semua sesi aktif jika user dinonaktifkan atau rolenya diubah
+        if (body.is_active === false || (body.role !== undefined && body.role !== targetUser.role)) {
+            await revokeUserSessions(body.id, "admin_user_update");
+        }
+
+        await recordStealthAuditLog({
             userId: auth.user.id,
             username: auth.user.username,
             actionType: "UPDATE_USER",
             targetId: body.id,
-            details: updates,
-        }).catch(() => {});
+            category: "AUTH_SESSION",
+            riskLevel: body.role || body.is_active === false ? "WARNING" : "INFO",
+            details: scrubSensitiveDetails({
+                target_username: targetUser.username,
+                changed_fields: Object.keys(updates).filter((k) => k !== "updated_at"),
+                role: body.role,
+                is_active: body.is_active,
+                reset_totp: body.reset_totp,
+            }),
+            strict: true,
+        });
 
         return NextResponse.json({
             success: true,
@@ -235,18 +259,17 @@ export async function PATCH(req: NextRequest) {
         });
     } catch (err) {
         return NextResponse.json(
-            { success: false, error: err instanceof Error ? err.message : "Akses ditolak." },
-            { status: 403 }
+            { success: false, error: err instanceof Error ? err.message : "Gagal memperbarui pengguna." },
+            { status: 500 }
         );
     }
 }
 
-/**
- * DELETE: Menghapus pengguna dari sistem
- */
 export async function DELETE(req: NextRequest) {
     try {
-        const auth = await requireAuth("superadmin");
+        const { auth, errorResponse } = await requireApiAuth({ role: "superadmin" });
+        if (errorResponse) return errorResponse;
+
         const { searchParams } = new URL(req.url);
         const userId = searchParams.get("id");
 
@@ -257,7 +280,6 @@ export async function DELETE(req: NextRequest) {
             );
         }
 
-        // Cegah superadmin menghapus akunnya sendiri
         if (userId === auth.user.id) {
             return NextResponse.json(
                 { success: false, error: "Anda tidak dapat menghapus akun Anda sendiri." },
@@ -265,21 +287,49 @@ export async function DELETE(req: NextRequest) {
             );
         }
 
-        const supabase = getSupabaseServerClient();
+        const supabase = getSupabaseAdminClient();
+        const { data: targetUser } = await supabase
+            .from("synerix_users")
+            .select("id, username, role, is_active")
+            .eq("id", userId)
+            .maybeSingle();
 
+        if (!targetUser) {
+            return NextResponse.json({ success: false, error: "Pengguna tidak ditemukan." }, { status: 404 });
+        }
+
+        if (targetUser.role === "superadmin" && targetUser.is_active) {
+            const { count: activeAdmins } = await supabase
+                .from("synerix_users")
+                .select("*", { count: "exact", head: true })
+                .eq("role", "superadmin")
+                .eq("is_active", true);
+
+            if ((activeAdmins || 0) <= 1) {
+                return NextResponse.json(
+                    { success: false, error: "Tidak dapat menghapus Superadmin terakhir." },
+                    { status: 400 }
+                );
+            }
+        }
+
+        await revokeUserSessions(userId, "user_deleted");
         const { error: deleteErr } = await supabase.from("synerix_users").delete().eq("id", userId);
 
         if (deleteErr) {
             return NextResponse.json({ success: false, error: deleteErr.message }, { status: 500 });
         }
 
-        // Catat Stealth Audit Log
-        recordStealthAuditLog({
+        await recordStealthAuditLog({
             userId: auth.user.id,
             username: auth.user.username,
             actionType: "DELETE_USER",
             targetId: userId,
-        }).catch(() => {});
+            category: "AUTH_SESSION",
+            riskLevel: "WARNING",
+            details: { deleted_username: targetUser.username, deleted_role: targetUser.role },
+            strict: true,
+        });
 
         return NextResponse.json({
             success: true,
@@ -287,18 +337,8 @@ export async function DELETE(req: NextRequest) {
         });
     } catch (err) {
         return NextResponse.json(
-            { success: false, error: err instanceof Error ? err.message : "Akses ditolak." },
-            { status: 403 }
+            { success: false, error: err instanceof Error ? err.message : "Gagal menghapus pengguna." },
+            { status: 500 }
         );
     }
 }
-
-// ----------------------------------------------------------------------------
-// BAGIAN 5: HELPER / UTILITY FUNCTIONS
-// ----------------------------------------------------------------------------
-// Tidak ada helper tambahan pada route ini
-
-// ----------------------------------------------------------------------------
-// BAGIAN 6: EXPORT & PUBLIC API
-// ----------------------------------------------------------------------------
-// GET, POST, PATCH, DELETE diekspor sebagai Next.js Route Handlers

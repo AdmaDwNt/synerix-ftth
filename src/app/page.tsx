@@ -23,10 +23,8 @@ import {
   Plus,
   ChevronRight
 } from "lucide-react";
-import { createClient } from "@/lib/supabase/client";
 
 export default function OverviewPage() {
-  const supabase = createClient();
 
   // Dynamic Metrics States
   const [workLogCount, setWorkLogCount] = useState<number | null>(null);
@@ -69,30 +67,22 @@ export default function OverviewPage() {
 
   const coreInfo = getCoreColorInfo(coreInputNumber);
 
-  // Fetch real statistics from Supabase
+  // Fetch real statistics from Server API (respecting user role & isolation)
   useEffect(() => {
     const fetchRealStats = async () => {
       setLoadingStats(true);
       try {
-        // 1. Total work logs
-        const { count: countWorkLogs, error: errWork } = await supabase
-          .from("work_logs")
-          .select("*", { count: "exact", head: true });
-
-        // 2. Dismantle Queue count
-        const { count: countDismantle, error: errDismantle } = await supabase
-          .from("dismantle_tasks")
-          .select("*", { count: "exact", head: true })
-          .eq("status", "QUEUE");
-
-        // 3. Joint Box count
-        const { count: countJointBox, error: errJoint } = await supabase
-          .from("joint_boxes")
-          .select("*", { count: "exact", head: true });
-
-        setWorkLogCount(errWork ? 0 : countWorkLogs || 0);
-        setDismantleQueueCount(errDismantle ? 0 : countDismantle || 0);
-        setJointBoxCount(errJoint ? 0 : countJointBox || 0);
+        const res = await fetch("/api/overview");
+        const json = await res.json();
+        if (res.ok && json.success && json.data) {
+          setWorkLogCount(json.data.workLogCount ?? 0);
+          setDismantleQueueCount(json.data.dismantleQueueCount ?? 0);
+          setJointBoxCount(json.data.jointBoxCount ?? 0);
+        } else {
+          setWorkLogCount(0);
+          setDismantleQueueCount(0);
+          setJointBoxCount(0);
+        }
       } catch (e) {
         console.error("Error fetching homepage dashboard stats:", e);
         setWorkLogCount(0);

@@ -1,122 +1,177 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createClient } from '@supabase/supabase-js';
-
-function getSupabaseServerClient() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
-  return createClient(url, key, { auth: { persistSession: false } });
-}
-
-export const INITIAL_TEMPLATES = [
-  {
-    id: 'tpl-1',
-    title: 'KONFIRMASI ULANG VIA TELFON',
-    category: 'KONFIRMASI PELANGGAN',
-    content: `*Tiket Adwan*\nKonfirmasi - Via Telfon\nKeterangan Adwan - Router tambahan belakang sering gangguan internet putus nyambung\nStatus - Sudah dijadwalkan tim teknisi untuk pengecekan ke lokasi`,
-    tags: ['konfirmasi', 'telfon'],
-  },
-  {
-    id: 'tpl-2',
-    title: 'List Paket Fibermaxs Office',
-    category: 'PEMBAYARAN',
-    content: `Pricelist:\n- 50 Mbps: Rp410.000\n- 100 Mbps: Rp720.000\n- 150 Mbps: Rp950.000\n- 200 Mbps: Rp1.180.000`,
-    tags: ['paket', 'office', 'fibermaxs'],
-  },
-  {
-    id: 'tpl-3',
-    title: 'List Paket Home dengan PPN 11%',
-    category: 'PEMBAYARAN',
-    content: `LIST PAKET BULANAN DENGAN PPN 11%\n5 Mbps Rp.131.000/bln\n10 Mbps Rp.166.500/bln\n20 Mbps Rp.222.000/bln\n50 Mbps Rp.244.200/bln`,
-    tags: ['paket', 'home', 'ppn'],
-  },
-  {
-    id: 'tpl-4',
-    title: 'Reboot alat adaptor',
-    category: 'KONFIRMASI PELANGGAN',
-    content: `Selamat {sapaan}\n\nMohon maaf, bisa dibantukan untuk melakukan reboot perangkat ONT/router dengan cara mencabut adaptor listrik dari perangkat.\n\nSetelah adaptor dicabut, mohon tunggu kurang lebih *3 menit*, kemudian pasang kembali adaptor dan tunggu hingga perangkat menyala serta koneksi internet kembali normal.`,
-    tags: ['troubleshooting', 'reboot', 'adaptor'],
-  },
-  {
-    id: 'tpl-5',
-    title: 'Format Laporan Tiket Shift ke Grup',
-    category: 'LAPORAN SHIFT',
-    content: `*LAPORAN SHIFT NOC*\nPetugas: {petugas}\nShift: {shift}\nTanggal: {tanggal}\n\nMenerima: {menerima} Tiket\nMenangani: {menangani} Tiket\n\nDetail:\n{detail_tiket}`,
-    tags: ['laporan', 'shift'],
-  },
-];
+import { getSupabaseAdminClient } from '@/lib/supabase/server';
+import { requireApiAuth, recordStealthAuditLog } from '@/lib/auth/session';
 
 export async function GET() {
   try {
-    const supabase = getSupabaseServerClient();
-    const { data, error } = await supabase.from('wa_templates').select('*').order('created_at', { ascending: true });
-    if (error || !data || data.length === 0) {
-      return NextResponse.json({ success: true, data: INITIAL_TEMPLATES });
+    const { errorResponse } = await requireApiAuth({ resource: 'wa_templates', action: 'read' });
+    if (errorResponse) return errorResponse;
+
+    const supabase = getSupabaseAdminClient();
+    const { data, error } = await supabase
+      .from('wa_templates')
+      .select('*')
+      .order('created_at', { ascending: true });
+
+    if (error) {
+      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
     }
-    return NextResponse.json({ success: true, data });
-  } catch (error: any) {
-    return NextResponse.json({ success: true, data: INITIAL_TEMPLATES });
+    return NextResponse.json({ success: true, data: data || [] });
+  } catch (error: unknown) {
+    return NextResponse.json(
+      { success: false, error: error instanceof Error ? error.message : 'Gagal memuat template WhatsApp' },
+      { status: 500 }
+    );
   }
 }
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    const supabase = getSupabaseServerClient();
+    const { auth, errorResponse } = await requireApiAuth({ resource: 'wa_templates', action: 'write' });
+    if (errorResponse) return errorResponse;
 
+    const body = await req.json();
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    const content = typeof body.content === 'string' ? body.content : '';
+    if (!title || !content) {
+      return NextResponse.json({ success: false, error: 'Judul dan isi template wajib diisi' }, { status: 400 });
+    }
+
+    const supabase = getSupabaseAdminClient();
     const newTemplate = {
-      title: body.title,
-      category: body.category || 'UMUM',
-      content: body.content,
-      tags: body.tags || [],
-      created_by: body.created_by || 'Staff NOC',
+      title,
+      category: typeof body.category === 'string' && body.category.trim() ? body.category.trim() : 'UMUM',
+      content,
+      tags: Array.isArray(body.tags) ? body.tags : [],
+      created_by: auth.user.username,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
 
-    const { data, error } = await supabase.from('wa_templates').insert([newTemplate]).select().single();
-    if (error) {
-      return NextResponse.json({ success: true, data: { id: `tpl-${Date.now()}`, ...newTemplate } });
+    const { data, error } = await supabase
+      .from('wa_templates')
+      .insert([newTemplate])
+      .select()
+      .single();
+
+    if (error || !data) {
+      return NextResponse.json(
+        { success: false, error: error?.message || 'Gagal menyimpan template WhatsApp' },
+        { status: 500 }
+      );
     }
+
+    await recordStealthAuditLog({
+      userId: auth.user.id,
+      username: auth.user.username,
+      actionType: 'CREATE_WA_TEMPLATE',
+      targetId: String(data.id),
+      category: 'DATA_ACTIVITY',
+      details: { title, category: newTemplate.category },
+      ipAddress: req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || '127.0.0.1',
+      userAgent: req.headers.get('user-agent') || 'unknown',
+    });
+
     return NextResponse.json({ success: true, data });
-  } catch (error: any) {
-    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return NextResponse.json(
+      { success: false, error: error instanceof Error ? error.message : 'Gagal membuat template WhatsApp' },
+      { status: 500 }
+    );
   }
 }
 
 export async function PUT(req: NextRequest) {
   try {
+    const { auth, errorResponse } = await requireApiAuth({ resource: 'wa_templates', action: 'write' });
+    if (errorResponse) return errorResponse;
+
     const body = await req.json();
     const { id, title, category, content, tags } = body;
-    const supabase = getSupabaseServerClient();
+    if (!id || typeof id !== 'string') {
+      return NextResponse.json({ success: false, error: 'ID template wajib diisi' }, { status: 400 });
+    }
 
-    const payload = {
-      title,
-      category,
-      content,
-      tags,
+    const supabase = getSupabaseAdminClient();
+    const payload: Record<string, unknown> = {
       updated_at: new Date().toISOString(),
     };
+    if (typeof title === 'string') payload.title = title;
+    if (typeof category === 'string') payload.category = category;
+    if (typeof content === 'string') payload.content = content;
+    if (Array.isArray(tags)) payload.tags = tags;
 
-    const { data, error } = await supabase.from('wa_templates').update(payload).eq('id', id).select().single();
+    const { data, error } = await supabase
+      .from('wa_templates')
+      .update(payload)
+      .eq('id', id)
+      .select()
+      .maybeSingle();
+
     if (error) {
-      return NextResponse.json({ success: true, data: { id, ...payload } });
+      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
     }
+    if (!data) {
+      return NextResponse.json({ success: false, error: 'Template tidak ditemukan' }, { status: 404 });
+    }
+
+    await recordStealthAuditLog({
+      userId: auth.user.id,
+      username: auth.user.username,
+      actionType: 'UPDATE_WA_TEMPLATE',
+      targetId: id,
+      category: 'DATA_ACTIVITY',
+      ipAddress: req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || '127.0.0.1',
+      userAgent: req.headers.get('user-agent') || 'unknown',
+    });
+
     return NextResponse.json({ success: true, data });
-  } catch (error: any) {
-    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return NextResponse.json(
+      { success: false, error: error instanceof Error ? error.message : 'Gagal memperbarui template WhatsApp' },
+      { status: 500 }
+    );
   }
 }
 
 export async function DELETE(req: NextRequest) {
   try {
+    const { auth, errorResponse } = await requireApiAuth({ resource: 'wa_templates', action: 'delete' });
+    if (errorResponse) return errorResponse;
+
     const { searchParams } = new URL(req.url);
     const id = searchParams.get('id');
     if (!id) return NextResponse.json({ success: false, error: 'ID wajib diisi' }, { status: 400 });
 
-    const supabase = getSupabaseServerClient();
-    await supabase.from('wa_templates').delete().eq('id', id);
+    const supabase = getSupabaseAdminClient();
+    const { data, error } = await supabase
+      .from('wa_templates')
+      .delete()
+      .eq('id', id)
+      .select();
+
+    if (error) {
+      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+    }
+    if (!data || data.length === 0) {
+      return NextResponse.json({ success: false, error: 'Template tidak ditemukan' }, { status: 404 });
+    }
+
+    await recordStealthAuditLog({
+      userId: auth.user.id,
+      username: auth.user.username,
+      actionType: 'DELETE_WA_TEMPLATE',
+      targetId: id,
+      category: 'DATA_ACTIVITY',
+      ipAddress: req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || '127.0.0.1',
+      userAgent: req.headers.get('user-agent') || 'unknown',
+    });
+
     return NextResponse.json({ success: true });
-  } catch (error: any) {
-    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return NextResponse.json(
+      { success: false, error: error instanceof Error ? error.message : 'Gagal menghapus template WhatsApp' },
+      { status: 500 }
+    );
   }
 }

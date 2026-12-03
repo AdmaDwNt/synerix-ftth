@@ -163,6 +163,18 @@ export default function Topbar() {
 
     const isShiftActive = pathname === "/shifts" || pathname === "/overtime";
 
+    const canSeeRoute = (href: string): boolean => {
+        if (!currentUser) return false;
+        if (currentUser.role === "superadmin") return true;
+        if (href === "/") return true;
+        return Array.isArray(currentUser.allowed_routes) && currentUser.allowed_routes.includes(href);
+    };
+
+    const showShifts = canSeeRoute("/shifts");
+    const showOvertime = canSeeRoute("/overtime");
+    const showNotes = canSeeRoute("/notes");
+    const showTicketHistory = canSeeRoute("/tickets/history");
+
     const initials = currentUser?.full_name
         ? currentUser.full_name
               .split(" ")
@@ -217,7 +229,7 @@ export default function Topbar() {
 
                         {/* Section Tengah: Navigasi Desktop Menu Links */}
                         <nav className="hidden lg:flex items-center gap-0.5 xl:gap-1">
-                            {primaryNavBefore.map((item) => {
+                            {primaryNavBefore.filter((item) => canSeeRoute(item.href)).map((item) => {
                                 const Icon = item.icon;
                                 const isActive = pathname === item.href;
                                 return (
@@ -241,6 +253,7 @@ export default function Topbar() {
                             })}
 
                             {/* Dropdown Menu Gabungan: Shift & Lembur */}
+                            {(showShifts || showOvertime) && (
                             <div className="relative" ref={shiftDropdownRef}>
                                 <button
                                     type="button"
@@ -261,6 +274,7 @@ export default function Topbar() {
                                         <div className="px-3.5 py-1 text-[10px] font-black uppercase tracking-wider text-slate-400">
                                             Manajemen Jadwal &amp; Jam Kerja
                                         </div>
+                                        {showShifts && (
                                         <Link
                                             href="/shifts"
                                             onClick={() => setShiftDropdownOpen(false)}
@@ -276,6 +290,8 @@ export default function Topbar() {
                                                 <div className="text-[10px] font-normal text-slate-400">Jadwal giliran kerja &amp; cuti teknisi</div>
                                             </div>
                                         </Link>
+                                        )}
+                                        {showOvertime && (
                                         <Link
                                             href="/overtime"
                                             onClick={() => setShiftDropdownOpen(false)}
@@ -291,11 +307,13 @@ export default function Topbar() {
                                                 <div className="text-[10px] font-normal text-slate-400">Pengajuan tugas lembur &amp; rekap</div>
                                             </div>
                                         </Link>
+                                        )}
                                     </div>
                                 )}
                             </div>
+                            )}
 
-                            {primaryNavAfter.map((item) => {
+                            {primaryNavAfter.filter((item) => canSeeRoute(item.href)).map((item) => {
                                 const Icon = item.icon;
                                 const isActive = pathname === item.href;
                                 return (
@@ -339,6 +357,7 @@ export default function Topbar() {
                                         <div className="px-3.5 py-1 text-[10px] font-black uppercase tracking-wider text-slate-400">
                                             Layanan NOC &amp; Operasional
                                         </div>
+                                        {showNotes && (
                                         <Link
                                             href="/notes"
                                             onClick={() => setLayananDropdownOpen(false)}
@@ -352,6 +371,8 @@ export default function Topbar() {
                                                 BETA
                                             </span>
                                         </Link>
+                                        )}
+                                        {showTicketHistory && (
                                         <Link
                                             href="/tickets/history"
                                             onClick={() => setLayananDropdownOpen(false)}
@@ -365,6 +386,7 @@ export default function Topbar() {
                                                 BETA
                                             </span>
                                         </Link>
+                                        )}
                                         <button
                                             type="button"
                                             onClick={() => {
@@ -558,7 +580,7 @@ export default function Topbar() {
 
                             {/* Menu Links */}
                             <div className="space-y-1">
-                                {[...primaryNavBefore, ...primaryNavAfter].map((item) => {
+                                {[...primaryNavBefore, ...primaryNavAfter].filter((item) => canSeeRoute(item.href)).map((item) => {
                                     const Icon = item.icon;
                                     const isActive = pathname === item.href;
                                     return (
@@ -581,10 +603,12 @@ export default function Topbar() {
                                     );
                                 })}
 
+                                {(showShifts || showOvertime) && (
                                 <div className="pt-2 border-t border-slate-100">
                                     <p className="px-3 py-1 text-[10px] font-black uppercase tracking-wider text-slate-400">
                                         Shift &amp; Lembur
                                     </p>
+                                    {showShifts && (
                                     <Link
                                         href="/shifts"
                                         onClick={() => setMobileMenuOpen(false)}
@@ -600,6 +624,8 @@ export default function Topbar() {
                                         </div>
                                         {pathname === "/shifts" && <span className="w-2 h-2 rounded-full bg-teal-600" />}
                                     </Link>
+                                    )}
+                                    {showOvertime && (
                                     <Link
                                         href="/overtime"
                                         onClick={() => setMobileMenuOpen(false)}
@@ -615,12 +641,15 @@ export default function Topbar() {
                                         </div>
                                         {pathname === "/overtime" && <span className="w-2 h-2 rounded-full bg-teal-600" />}
                                     </Link>
+                                    )}
                                 </div>
+                                )}
 
                                 <div className="pt-2 border-t border-slate-100">
                                     <p className="px-3 py-1 text-[10px] font-black uppercase tracking-wider text-slate-400">
                                         Layanan Tambahan
                                     </p>
+                                    {showNotes && (
                                     <Link
                                         href="/notes"
                                         onClick={() => setMobileMenuOpen(false)}
@@ -629,6 +658,8 @@ export default function Topbar() {
                                         <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
                                         <span>Catatan Sheet NOC (BETA)</span>
                                     </Link>
+                                    )}
+                                    {showTicketHistory && (
                                     <Link
                                         href="/tickets/history"
                                         onClick={() => setMobileMenuOpen(false)}
@@ -637,6 +668,7 @@ export default function Topbar() {
                                         <History className="w-4 h-4 text-teal-600" />
                                         <span>Riwayat Tiket Shift (BETA)</span>
                                     </Link>
+                                    )}
                                     <button
                                         type="button"
                                         onClick={() => {
@@ -705,7 +737,7 @@ export default function Topbar() {
             {/* MOBILE BOTTOM NAVIGATION BAR */}
             <div className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 shadow-[0_-2px_10px_rgba(0,0,0,0.05)] lg:hidden">
                 <div className="grid grid-cols-5 h-15 max-w-md mx-auto px-1">
-                    {mobileBottomNav.map((item) => {
+                    {mobileBottomNav.filter((item) => canSeeRoute(item.href)).map((item) => {
                         const Icon = item.icon;
                         const isActive = pathname === item.href;
                         return (

@@ -8,7 +8,6 @@ import {
     RefreshCw,
     Calendar,
 } from "lucide-react";
-import { createClient } from "@/lib/supabase/client";
 import WorkLogCard from "@/components/work-logs/WorkLogCard";
 import WorkLogTable from "@/components/work-logs/WorkLogTable";
 import DataTablePagination from "@/components/layout/DataTablePagination";
@@ -19,7 +18,6 @@ import CustomSelect from "@/components/ui/CustomSelect";
 import SynerixNotify, { useNotify } from "@/components/ui/SynerixNotify";
 
 export default function WorkLogsPage() {
-    const supabase = createClient();
     const searchInputRef = useRef<HTMLInputElement>(null);
     const [logs, setLogs] = useState<WorkLogItem[]>([]);
     const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
@@ -87,33 +85,21 @@ export default function WorkLogsPage() {
     const [currentPage, setCurrentPage] = useState(1);
     const [pageSize, setPageSize] = useState(25);
 
-    // Fetch Data Pekerjaan dari Supabase dengan Proteksi Data Isolation
+    // Fetch Data Pekerjaan dari Server API dengan Proteksi Data Isolation
     const fetchWorkLogs = async () => {
         setLoading(true);
         try {
-            let query = supabase
-                .from("work_logs")
-                .select("*")
-                .order("created_at", { ascending: false });
-
-            // ISOLASI DATA PER-USER:
-            // 1. Jika pengguna adalah teknisi biasa, batasi query HANYA data miliknya
-            if (currentUser && currentUser.role === "technician") {
-                query = query.or(`user_id.eq.${currentUser.id},created_by_username.eq.${currentUser.username}`);
+            const params = new URLSearchParams();
+            if (currentUser?.role === "superadmin" && memberFilter) {
+                params.set("member", memberFilter);
             }
-            // 2. Jika Superadmin memilih filter switcher anggota tertentu
-            else if (currentUser && currentUser.role === "superadmin") {
-                if (memberFilter === "ME") {
-                    query = query.or(`user_id.eq.${currentUser.id},created_by_username.eq.${currentUser.username}`);
-                } else if (memberFilter !== "ALL") {
-                    query = query.eq("created_by_username", memberFilter);
-                }
-            }
+            const res = await fetch(`/api/work-logs?${params.toString()}`);
+            const json = await res.json();
 
-            const { data, error } = await query;
-
-            if (!error && data) {
-                setLogs(data as WorkLogItem[]);
+            if (res.ok && json.success && Array.isArray(json.data)) {
+                setLogs(json.data as WorkLogItem[]);
+            } else {
+                setLogs([]);
             }
         } catch (e) {
             console.error("Error fetching work logs:", e);
@@ -147,21 +133,30 @@ export default function WorkLogsPage() {
             durationMs: 5000,
             onAction: async () => {
                 try {
-                    await supabase.from("work_logs").insert([log]);
-                    setLogs((prev) => [log, ...prev]);
-                    notify.snackbar("info", `Catatan "${log.title}" berhasil dipulihkan.`);
-                } catch (e: any) {
+                    const restoreRes = await fetch("/api/work-logs", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(log),
+                    });
+                    if (restoreRes.ok) {
+                        setLogs((prev) => [log, ...prev]);
+                        notify.snackbar("info", `Catatan "${log.title}" berhasil dipulihkan.`);
+                    }
+                } catch (e: unknown) {
                     console.error("Gagal mengurungkan:", e);
                 }
             },
         });
 
-        // 3. Eksekusi DELETE ke Supabase di background
+        // 3. Eksekusi DELETE melalui Server API
         try {
-            const { error } = await supabase.from("work_logs").delete().eq("id", logId);
-            if (error) {
+            const res = await fetch(`/api/work-logs/${encodeURIComponent(logId)}`, {
+                method: "DELETE",
+            });
+            const json = await res.json();
+            if (!res.ok || !json.success) {
                 setLogs((prev) => [log, ...prev]);
-                notify.toast("error", error.message, {
+                notify.toast("error", json.error || "Gagal menghapus catatan dari server.", {
                     title: "Gagal Menghapus dari Database",
                 });
             }

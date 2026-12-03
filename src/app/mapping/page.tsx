@@ -26,7 +26,6 @@ import {
     Maximize2,
     Minimize2,
 } from "lucide-react";
-import { createClient } from "@/lib/supabase/client";
 import CustomSelect, { SelectOption } from "@/components/ui/CustomSelect";
 import {
     KmlLayer,
@@ -63,7 +62,6 @@ const FTTHMap = dynamic(() => import("@/components/maps/FTTHMap"), {
 });
 
 export default function MappingPage() {
-    const supabase = createClient();
     const formRef = useRef<HTMLDivElement>(null);
     const mapContainerRef = useRef<HTMLDivElement>(null);
     const [isFullscreen, setIsFullscreen] = useState(false);
@@ -128,31 +126,19 @@ export default function MappingPage() {
         { value: "CLOSURE", label: "Joint Box / Closure", colorDot: "bg-indigo-500" },
     ];
 
-    // 1. Fetch seluruh data GIS (Layers, Nodes, Lines)
+    // 1. Fetch seluruh data GIS (Layers, Nodes, Lines) melalui Server API
     const fetchAllGisData = async () => {
         setLoading(true);
         setFetchError(null);
         try {
-            const { data: layerData, error: layerError } = await supabase
-                .from("kml_layers")
-                .select("*")
-                .order("created_at", { ascending: false });
-            if (layerError) throw new Error(`Layers: ${layerError.message}`);
-            if (layerData) setLayers(layerData);
-
-            const { data: nodeData, error: nodeError } = await supabase
-                .from("network_nodes")
-                .select("*")
-                .order("created_at", { ascending: false });
-            if (nodeError) throw new Error(`Nodes: ${nodeError.message}`);
-            if (nodeData) setNodes(nodeData);
-
-            const { data: lineData, error: lineError } = await supabase
-                .from("network_lines")
-                .select("*")
-                .order("created_at", { ascending: false });
-            if (lineError) throw new Error(`Lines: ${lineError.message}`);
-            if (lineData) setLines(lineData);
+            const res = await fetch("/api/gis");
+            const json = await res.json();
+            if (!res.ok || !json.success || !json.data) {
+                throw new Error(json.error || "Gagal memuat data GIS.");
+            }
+            setLayers(json.data.layers || []);
+            setNodes(json.data.nodes || []);
+            setLines(json.data.lines || []);
         } catch (err: any) {
             const message = err?.message || "Gagal memuat data GIS. Periksa koneksi internet Anda.";
             console.error("Error fetching GIS data:", err);
@@ -185,7 +171,7 @@ export default function MappingPage() {
             prev.map((l) => (l.id === layerId ? { ...l, is_visible: isVisible } : l))
         );
         try {
-            await toggleGisLayerVisibility(supabase, layerId, isVisible);
+            await toggleGisLayerVisibility(layerId, isVisible);
         } catch (err: any) {
             console.error("Gagal toggle layer:", err);
             fetchAllGisData();
@@ -195,7 +181,7 @@ export default function MappingPage() {
     // Handle Hapus Layer
     const handleDeleteLayer = async (layerId: string) => {
         try {
-            await deleteGisLayer(supabase, layerId);
+            await deleteGisLayer(layerId);
             setLayers((prev) => prev.filter((l) => l.id !== layerId));
             setNodes((prev) => prev.filter((n) => n.layer_id !== layerId));
             setLines((prev) => prev.filter((l) => l.layer_id !== layerId));
@@ -353,7 +339,7 @@ export default function MappingPage() {
         };
     }, [isFullscreen]);
 
-    // Simpan Manual Node ke Supabase
+    // Simpan Manual Node melalui Server API
     const handleSaveManualNode = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!name.trim()) return alert("Nama perangkat wajib diisi!");
@@ -361,31 +347,35 @@ export default function MappingPage() {
 
         setSaving(true);
         try {
-            const { data, error } = await supabase
-                .from("network_nodes")
-                .insert({
-                    name: name.trim(),
-                    type,
-                    status: "ACTIVE",
-                    description: description.trim() || null,
-                    latitude,
-                    longitude,
-                    layer_id: selectedLayerId || null,
-                    capacity: type === "ODC" ? 144 : type === "ODP" ? 8 : 0,
-                    used_ports: 0,
-                })
-                .select()
-                .single();
+            const res = await fetch("/api/gis", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    action: "create_node",
+                    payload: {
+                        name: name.trim(),
+                        type,
+                        status: "ACTIVE",
+                        description: description.trim() || null,
+                        latitude,
+                        longitude,
+                        layer_id: selectedLayerId || null,
+                        capacity: type === "ODC" ? 144 : type === "ODP" ? 8 : 0,
+                        used_ports: 0,
+                    },
+                }),
+            });
+            const json = await res.json();
 
-            if (error) throw error;
-            if (data) {
-                setNodes((prev) => [data, ...prev]);
-                setIsAdding(false);
-                setName("");
-                setDescription("");
-                setLatitude(null);
-                setLongitude(null);
+            if (!res.ok || !json.success || !json.data) {
+                throw new Error(json.error || "Gagal menyimpan titik node.");
             }
+            setNodes((prev) => [json.data, ...prev]);
+            setIsAdding(false);
+            setName("");
+            setDescription("");
+            setLatitude(null);
+            setLongitude(null);
         } catch (err: any) {
             alert("Gagal menyimpan titik: " + err.message);
         } finally {
@@ -396,8 +386,13 @@ export default function MappingPage() {
     // Hapus Single Node
     const handleDeleteSingleNode = async (nodeId: string) => {
         try {
-            const { error } = await supabase.from("network_nodes").delete().eq("id", nodeId);
-            if (error) throw error;
+            const res = await fetch(`/api/gis?entity=node&id=${encodeURIComponent(nodeId)}`, {
+                method: "DELETE",
+            });
+            const json = await res.json();
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || "Gagal menghapus node.");
+            }
             setNodes((prev) => prev.filter((n) => n.id !== nodeId));
             if (selectedNode?.id === nodeId) setSelectedNode(null);
         } catch (err: any) {
@@ -408,8 +403,15 @@ export default function MappingPage() {
     // Batch Delete Nodes
     const handleBatchDeleteNodes = async (nodeIds: string[]) => {
         try {
-            const { error } = await supabase.from("network_nodes").delete().in("id", nodeIds);
-            if (error) throw error;
+            const res = await fetch("/api/gis?entity=nodes", {
+                method: "DELETE",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ ids: nodeIds }),
+            });
+            const json = await res.json();
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || "Gagal menghapus beberapa node.");
+            }
             setNodes((prev) => prev.filter((n) => !nodeIds.includes(n.id)));
         } catch (err: any) {
             alert("Gagal menghapus beberapa node: " + err.message);
@@ -1018,7 +1020,6 @@ export default function MappingPage() {
                 isOpen={!!editingNode}
                 node={editingNode}
                 layers={layers}
-                supabase={supabase}
                 onClose={() => setEditingNode(null)}
                 onSaved={(updated) => {
                     setNodes((prev) => prev.map((n) => (n.id === updated.id ? updated : n)));
@@ -1035,7 +1036,6 @@ export default function MappingPage() {
                 isOpen={!!editingLine}
                 line={editingLine}
                 layers={layers}
-                supabase={supabase}
                 onClose={() => setEditingLine(null)}
                 onSaved={(updated) => {
                     setLines((prev) => prev.map((l) => (l.id === updated.id ? updated : l)));
@@ -1058,7 +1058,6 @@ export default function MappingPage() {
                 coordinates={drawingPoints}
                 totalLengthMeters={drawingTotalMeters}
                 layers={layers}
-                supabase={supabase}
                 onCreated={(newLine) => {
                     setLines((prev) => [newLine, ...prev]);
                     setIsDrawingLine(false);
@@ -1083,7 +1082,6 @@ export default function MappingPage() {
             <OdpPortMatrixModal
                 isOpen={!!portMatrixNode}
                 node={portMatrixNode}
-                supabase={supabase}
                 onClose={() => setPortMatrixNode(null)}
                 onPortsUpdated={fetchAllGisData}
             />

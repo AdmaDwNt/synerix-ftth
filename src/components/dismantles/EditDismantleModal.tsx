@@ -2,7 +2,6 @@
 
 import { useState, useEffect } from "react";
 import { DismantleTask } from "@/lib/types/dismantle";
-import { createClient } from "@/lib/supabase/client";
 import {
     Pencil,
     X,
@@ -27,8 +26,6 @@ export default function EditDismantleModal({
     onClose,
     onSuccess,
 }: EditDismantleModalProps) {
-    const supabase = createClient();
-
     const [customerId, setCustomerId] = useState("");
     const [customerName, setCustomerName] = useState("");
     const [phoneNumber, setPhoneNumber] = useState("");
@@ -103,9 +100,10 @@ export default function EditDismantleModal({
                 updated_at: new Date().toISOString(),
             };
 
-            const { error } = await supabase
-                .from("dismantle_tasks")
-                .update({
+            const res = await fetch(`/api/dismantles/${encodeURIComponent(task.id)}`, {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
                     customer_id: updated.customer_id,
                     customer_name: updated.customer_name,
                     phone_number: updated.phone_number,
@@ -115,16 +113,15 @@ export default function EditDismantleModal({
                     device_type: updated.device_type,
                     latitude: updated.latitude,
                     longitude: updated.longitude,
-                    updated_at: updated.updated_at,
-                })
-                .eq("id", task.id);
+                }),
+            });
+            const json = await res.json();
 
-            if (error) {
-                console.error("Gagal update data di Supabase:", error);
-                throw new Error(error.message);
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || "Gagal menyimpan perubahan.");
             }
 
-            onSuccess(updated);
+            onSuccess((json.data as DismantleTask) || updated);
             onClose();
         } catch (err: unknown) {
             alert("Terjadi kesalahan: " + (err instanceof Error ? err.message : String(err)));

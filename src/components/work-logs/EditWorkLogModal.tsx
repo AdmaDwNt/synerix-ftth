@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { createClient } from "@/lib/supabase/client";
 import { Pencil, X, MapPin, Compass } from "lucide-react";
 import CustomSelect from "@/components/ui/CustomSelect";
 import { useSynerixUI } from "@/components/providers/SynerixUIProvider";
@@ -35,7 +34,6 @@ export default function EditWorkLogModal({
     onClose,
     onSuccess,
 }: EditWorkLogModalProps) {
-    const supabase = createClient();
     const { snackbar, warning: notifyWarning, error: notifyError } = useSynerixUI();
 
     const [title, setTitle] = useState("");
@@ -111,9 +109,10 @@ export default function EditWorkLogModal({
                 longitude,
             };
 
-            const { error } = await supabase
-                .from("work_logs")
-                .update({
+            const res = await fetch(`/api/work-logs/${encodeURIComponent(log.id)}`, {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
                     title: updated.title,
                     category: updated.category,
                     case_description: updated.case_description,
@@ -123,16 +122,16 @@ export default function EditWorkLogModal({
                     status: updated.status,
                     latitude: updated.latitude,
                     longitude: updated.longitude,
-                })
-                .eq("id", log.id);
+                }),
+            });
+            const json = await res.json();
 
-            if (error) {
-                console.error("Gagal update work_log:", error);
-                throw new Error(error.message);
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || "Gagal menyimpan perubahan.");
             }
 
             snackbar("success", "Perubahan catatan pekerjaan berhasil disimpan.");
-            onSuccess(updated);
+            onSuccess((json.data as WorkLogItem) || updated);
             onClose();
         } catch (err: unknown) {
             notifyError("Gagal menyimpan perubahan: " + (err instanceof Error ? err.message : String(err)), {

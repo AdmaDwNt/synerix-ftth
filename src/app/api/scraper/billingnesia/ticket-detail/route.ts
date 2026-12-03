@@ -12,7 +12,7 @@
 // ----------------------------------------------------------------------------
 import { NextRequest, NextResponse } from "next/server";
 import { scrapeTicketDetail } from "@/lib/scraper/billingnesiaScraper";
-import { getCurrentUser } from "@/lib/auth/session";
+import { requireApiAuth, recordStealthAuditLog } from "@/lib/auth/session";
 
 // ----------------------------------------------------------------------------
 // BAGIAN 2: DEFINISI TIPE & INTERFACE (TYPESCRIPT CONTRACT)
@@ -32,6 +32,9 @@ export const dynamic = "force-dynamic";
 // ----------------------------------------------------------------------------
 export async function POST(req: NextRequest) {
     try {
+        const { auth, errorResponse } = await requireApiAuth({ resource: "scraper_read", action: "read" });
+        if (errorResponse) return errorResponse;
+
         const body: TicketDetailRequestBody = await req.json();
         const { ticket_id } = body;
 
@@ -46,9 +49,7 @@ export async function POST(req: NextRequest) {
             );
         }
 
-        // Ambil sesi user aktif jika ada
-        const auth = await getCurrentUser();
-        const userCookie = auth?.billingnesiaCookie;
+        const userCookie = auth.billingnesiaCookie;
 
         if (!userCookie) {
             const username = process.env.BILLINGNESIA_USERNAME;
@@ -57,7 +58,7 @@ export async function POST(req: NextRequest) {
                 return NextResponse.json(
                     {
                         success: false,
-                        error: "Kredensial Billingnesia belum dikonfigurasi di server. Silakan login terlebih dahulu.",
+                        error: "Sesi Billingnesia tidak aktif. Silakan login ulang untuk menyegarkan sesi.",
                     },
                     { status: 401 }
                 );
@@ -65,6 +66,17 @@ export async function POST(req: NextRequest) {
         }
 
         const detail = await scrapeTicketDetail(cleanTicketId, userCookie);
+
+        await recordStealthAuditLog({
+            userId: auth.user.id,
+            username: auth.user.username,
+            actionType: "SCRAPE_TICKET_DETAIL",
+            targetId: cleanTicketId,
+            category: "DATA_ACTIVITY",
+            details: { ticket_id: cleanTicketId },
+            ipAddress: req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "127.0.0.1",
+            userAgent: req.headers.get("user-agent") || "unknown",
+        });
 
         return NextResponse.json(
             {

@@ -16,14 +16,12 @@ import {
     RefreshCw
 } from "lucide-react";
 import { JointBox, JointBoxSplice, CoreStatus } from "@/lib/types/coreGuide";
-import { createClient } from "@/lib/supabase/client";
 import { getGoogleMapsUrl } from "@/lib/ftth/distance";
 import JointingMatrixTable from "@/components/core-guide/JointingMatrixTable";
 
 export default function JointBoxDetailPage() {
     const params = useParams();
     const boxId = params?.id as string;
-    const supabase = createClient();
 
     const [jointBox, setJointBox] = useState<JointBox | null>(null);
     const [splices, setSplices] = useState<JointBoxSplice[]>([]);
@@ -31,38 +29,23 @@ export default function JointBoxDetailPage() {
     const [trayPhotoUrl, setTrayPhotoUrl] = useState<string | null>(null);
     const [uploadingPhoto, setUploadingPhoto] = useState(false);
 
-    // Fetch detail Joint Box & Splices
+    // Fetch detail Joint Box & Splices melalui Server API
     useEffect(() => {
         if (!boxId) return;
 
         const loadData = async () => {
             setLoading(true);
             try {
-                // Fetch Box from Supabase
-                const { data: boxData } = await supabase
-                    .from("joint_boxes")
-                    .select("*")
-                    .eq("id", boxId)
-                    .single();
+                const res = await fetch(`/api/core-guide?boxId=${encodeURIComponent(boxId)}`);
+                const json = await res.json();
 
-                if (boxData) {
-                    setJointBox(boxData as JointBox);
-                    setTrayPhotoUrl(boxData.tray_photo_url || null);
+                if (res.ok && json.success && json.data) {
+                    const boxData = json.data.jointBox as JointBox | null;
+                    setJointBox(boxData);
+                    setTrayPhotoUrl(boxData?.tray_photo_url || null);
+                    setSplices(Array.isArray(json.data.splices) ? json.data.splices : []);
                 } else {
                     setJointBox(null);
-                }
-
-                // Fetch Splices
-                const { data: spliceData } = await supabase
-                    .from("joint_box_splices")
-                    .select("*")
-                    .eq("joint_box_id", boxId)
-                    .order("tray_number", { ascending: true })
-                    .order("in_core_global", { ascending: true });
-
-                if (spliceData) {
-                    setSplices(spliceData as JointBoxSplice[]);
-                } else {
                     setSplices([]);
                 }
             } catch (err) {
@@ -79,67 +62,84 @@ export default function JointBoxDetailPage() {
 
     // Handler Add Splice
     const handleAddSplice = async (newSplice: Omit<JointBoxSplice, "id">) => {
-        const payload: JointBoxSplice = {
-            ...newSplice,
-            id: crypto.randomUUID(),
-        };
-
-        try {
-            await supabase.from("joint_box_splices").insert([payload]);
-        } catch (err) {
-            console.warn("Gagal simpan ke Supabase, simpan lokal:", err);
+        const res = await fetch("/api/core-guide", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ entity: "splice", payload: newSplice }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json.success || !json.data) {
+            console.warn("Gagal simpan splice:", json.error);
+            return;
         }
 
-        setSplices((prev) => [...prev, payload]);
+        setSplices((prev) => [...prev, json.data as JointBoxSplice]);
     };
 
     // Handler Update Splice Status
     const handleUpdateSpliceStatus = async (id: string, newStatus: CoreStatus) => {
-        try {
-            await supabase
-                .from("joint_box_splices")
-                .update({ status: newStatus, updated_at: new Date().toISOString() })
-                .eq("id", id);
-        } catch (err) {
-            console.warn("Gagal update status di Supabase:", err);
+        const res = await fetch("/api/core-guide", {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ entity: "splice", id, payload: { status: newStatus } }),
+        });
+        if (res.ok) {
+            setSplices((prev) =>
+                prev.map((s) => (s.id === id ? { ...s, status: newStatus } : s))
+            );
         }
-
-        setSplices((prev) =>
-            prev.map((s) => (s.id === id ? { ...s, status: newStatus } : s))
-        );
     };
 
     // Handler Delete Splice
     const handleDeleteSplice = async (id: string) => {
-        try {
-            await supabase.from("joint_box_splices").delete().eq("id", id);
-        } catch (err) {
-            console.warn("Gagal delete di Supabase:", err);
+        const res = await fetch(`/api/core-guide?entity=splice&id=${encodeURIComponent(id)}`, {
+            method: "DELETE",
+        });
+        if (res.ok) {
+            setSplices((prev) => prev.filter((s) => s.id !== id));
         }
-
-        setSplices((prev) => prev.filter((s) => s.id !== id));
     };
 
-    // Handler Upload Foto Baki
-    const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    // Handler Upload Foto Baki via Private Storage API
+    const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
         if (!file) return;
 
         setUploadingPhoto(true);
-        // Local preview simulation
-        const previewUrl = URL.createObjectURL(file);
-        setTrayPhotoUrl(previewUrl);
-
-        // Update di supabase
         try {
-            supabase
-                .from("joint_boxes")
-                .update({ tray_photo_url: previewUrl })
-                .eq("id", boxId);
-        } catch (e) {
-            console.warn(e);
+            const formData = new FormData();
+            formData.append("file", file);
+            formData.append("folder", "core-guide");
+            formData.append("resource", "core_guide");
+
+            const uploadRes = await fetch("/api/storage/upload", {
+                method: "POST",
+                body: formData,
+            });
+            const uploadJson = await uploadRes.json();
+            if (!uploadRes.ok || !uploadJson.success || !uploadJson.proxyUrl) {
+                console.warn("Gagal upload foto tray:", uploadJson.error);
+                return;
+            }
+
+            const patchRes = await fetch("/api/core-guide", {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    entity: "joint_box",
+                    id: boxId,
+                    payload: { tray_photo_url: uploadJson.proxyUrl },
+                }),
+            });
+
+            if (patchRes.ok) {
+                setTrayPhotoUrl(uploadJson.proxyUrl);
+            }
+        } catch (err) {
+            console.warn(err);
+        } finally {
+            setUploadingPhoto(false);
         }
-        setUploadingPhoto(false);
     };
 
     if (loading || !jointBox) {

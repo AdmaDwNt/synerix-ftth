@@ -4,7 +4,6 @@ import { useState } from "react";
 import { Plus, X, Network, Loader2, Save } from "lucide-react";
 import { CableType, InstallationType, KmlLayer, NetworkLine } from "@/lib/types/gis";
 import CustomSelect, { SelectOption } from "@/components/ui/CustomSelect";
-import { SupabaseClient } from "@supabase/supabase-js";
 import { formatDistance } from "@/lib/ftth/distance";
 
 interface CableCreateModalProps {
@@ -13,7 +12,6 @@ interface CableCreateModalProps {
     coordinates: [number, number][];
     totalLengthMeters: number;
     layers: KmlLayer[];
-    supabase: SupabaseClient;
     onCreated: (newLine: NetworkLine) => void;
 }
 
@@ -23,7 +21,6 @@ export default function CableCreateModal({
     coordinates,
     totalLengthMeters,
     layers,
-    supabase,
     onCreated,
 }: CableCreateModalProps) {
     if (!isOpen) return null;
@@ -83,24 +80,18 @@ export default function CableCreateModal({
         };
 
         try {
-            const { data, error } = await supabase
-                .from("network_lines")
-                .insert(newRow)
-                .select()
-                .single();
-
-            if (error) throw error;
-
-            // Catat audit
-            await supabase.from("gis_audit_logs").insert({
-                entity_type: "LINE",
-                entity_id: data.id,
-                entity_name: name.trim(),
-                action: "CREATE",
-                changes_summary: newRow,
+            const res = await fetch("/api/gis", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "create_line", payload: newRow }),
             });
+            const json = await res.json();
 
-            onCreated(data as NetworkLine);
+            if (!res.ok || !json.success || !json.data) {
+                throw new Error(json.error || "Gagal menyimpan jalur kabel baru.");
+            }
+
+            onCreated(json.data as NetworkLine);
             onClose();
         } catch (err: any) {
             console.error("Gagal simpan kabel baru:", err);

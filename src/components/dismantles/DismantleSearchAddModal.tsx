@@ -16,7 +16,6 @@ import {
     Send
 } from "lucide-react";
 import { DismantleTask } from "@/lib/types/dismantle";
-import { createClient } from "@/lib/supabase/client";
 import {
     BillingnesiaCandidate,
     BillingnesiaScrapedData
@@ -33,8 +32,6 @@ export default function DismantleSearchAddModal({
     onClose,
     onSuccess,
 }: DismantleSearchAddModalProps) {
-    const supabase = createClient();
-
     const [query, setQuery] = useState("");
     const [isSearching, setIsSearching] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
@@ -187,14 +184,18 @@ export default function DismantleSearchAddModal({
                 updated_at: new Date().toISOString(),
             };
 
-            const { error } = await supabase.from("dismantle_tasks").insert([payload]);
+            const res = await fetch("/api/dismantles", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+            });
+            const json = await res.json();
 
-            if (error) {
-                console.error("Gagal simpan ke Supabase:", error);
-                throw new Error(error.message);
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || "Gagal menyimpan tugas dismantle.");
             }
 
-            onSuccess(payload as DismantleTask);
+            onSuccess((json.data as DismantleTask) || (payload as DismantleTask));
             onClose();
         } catch (err: unknown) {
             setErrorMessage(err instanceof Error ? err.message : "Gagal menyimpan tugas dismantle.");

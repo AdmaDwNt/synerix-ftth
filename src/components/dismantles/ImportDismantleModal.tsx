@@ -3,7 +3,6 @@
 import { useState } from "react";
 import * as XLSX from "xlsx";
 import { DismantleTask } from "@/lib/types/dismantle";
-import { createClient } from "@/lib/supabase/client";
 import {
     FileSpreadsheet,
     Upload,
@@ -25,7 +24,6 @@ export default function ImportDismantleModal({
     onClose,
     onSuccess,
 }: ImportDismantleModalProps) {
-    const supabase = createClient();
     const [file, setFile] = useState<File | null>(null);
     const [parsedRows, setParsedRows] = useState<any[]>([]);
     const [loading, setLoading] = useState(false);
@@ -142,17 +140,21 @@ export default function ImportDismantleModal({
         setLoading(true);
         setErrorMsg(null);
         try {
-            const { error } = await supabase.from("dismantle_tasks").insert(parsedRows);
+            const res = await fetch("/api/dismantles", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ items: parsedRows, syncWorkLogs: false }),
+            });
+            const json = await res.json();
 
-            if (error) {
-                console.error("Supabase insert error:", error);
-                throw new Error(error.message);
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || "Gagal mengimpor data dismantle.");
             }
 
-            onSuccess(parsedRows as DismantleTask[]);
+            onSuccess((json.data as DismantleTask[]) || (parsedRows as DismantleTask[]));
             onClose();
         } catch (err: unknown) {
-            setErrorMsg("Gagal mengimpor ke Supabase: " + (err instanceof Error ? err.message : String(err)));
+            setErrorMsg("Gagal mengimpor data: " + (err instanceof Error ? err.message : String(err)));
         } finally {
             setLoading(false);
         }

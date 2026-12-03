@@ -15,7 +15,6 @@ import {
     Check,
     ChevronLeft,
 } from "lucide-react";
-import { createClient } from "@/lib/supabase/client";
 import {
     BillingnesiaCandidate,
     BillingnesiaScrapedData,
@@ -34,8 +33,6 @@ export default function WorkLogSearchAddModal({
     onClose,
     onSuccess,
 }: WorkLogSearchAddModalProps) {
-    const supabase = createClient();
-
     // 1. Search Query & States
     const [query, setQuery] = useState("");
     const [isSearching, setIsSearching] = useState(false);
@@ -280,13 +277,18 @@ export default function WorkLogSearchAddModal({
                 created_by_username: currentUser?.username || null,
             };
 
-            const { error } = await supabase.from("work_logs").insert([payload]);
+            const res = await fetch("/api/work-logs", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+            });
+            const json = await res.json();
 
-            if (error) {
-                throw new Error(error.message);
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || "Gagal menyimpan log pekerjaan.");
             }
 
-            onSuccess(payload);
+            onSuccess((json.data as WorkLogItem) || payload);
             onClose();
         } catch (err: unknown) {
             setErrorMessage(err instanceof Error ? err.message : "Gagal menyimpan log pekerjaan.");

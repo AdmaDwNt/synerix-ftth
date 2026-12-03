@@ -13,7 +13,7 @@
 // ----------------------------------------------------------------------------
 import { NextRequest, NextResponse } from "next/server";
 import { scrapeBillingnesiaData } from "@/lib/scraper/billingnesiaScraper";
-import { getCurrentUser } from "@/lib/auth/session";
+import { requireApiAuth, recordStealthAuditLog } from "@/lib/auth/session";
 
 // ----------------------------------------------------------------------------
 // BAGIAN 2: DEFINISI TIPE & INTERFACE (TYPESCRIPT CONTRACT)
@@ -34,6 +34,9 @@ export const dynamic = "force-dynamic";
 // ----------------------------------------------------------------------------
 export async function POST(req: NextRequest) {
     try {
+        const { auth, errorResponse } = await requireApiAuth({ resource: "scraper_read", action: "read" });
+        if (errorResponse) return errorResponse;
+
         const body: ScraperRequestBody = await req.json();
         const { query, customer_id } = body;
 
@@ -50,10 +53,8 @@ export async function POST(req: NextRequest) {
         }
 
         // 1. Ambil cookie sesi dari user yang sedang login (Multi-User Session Isolation)
-        const auth = await getCurrentUser();
-        const userCookie = auth?.billingnesiaCookie;
+        const userCookie = auth.billingnesiaCookie;
 
-        // 2. Jika tidak ada user login aktif, pastikan kredensial fallback di env tersedia
         if (!userCookie) {
             const username = process.env.BILLINGNESIA_USERNAME;
             const password = process.env.BILLINGNESIA_PASSWORD;
@@ -61,15 +62,26 @@ export async function POST(req: NextRequest) {
                 return NextResponse.json(
                     {
                         success: false,
-                        error: "Kredensial Billingnesia belum dikonfigurasi di server. Silakan login terlebih dahulu.",
+                        error: "Sesi Billingnesia tidak aktif. Silakan login ulang untuk menyegarkan sesi.",
                     },
                     { status: 401 }
                 );
             }
         }
 
-        // 3. Jalankan scraper dengan cookie sesi user aktif
+        // 2. Jalankan scraper dengan cookie sesi user aktif
         const result = await scrapeBillingnesiaData(effectiveQuery, customer_id, userCookie);
+
+        await recordStealthAuditLog({
+            userId: auth.user.id,
+            username: auth.user.username,
+            actionType: "SCRAPE_BILLINGNESIA",
+            targetId: effectiveQuery,
+            category: "DATA_ACTIVITY",
+            details: { query: effectiveQuery, hasCustomerId: Boolean(customer_id), success: result.success },
+            ipAddress: req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "127.0.0.1",
+            userAgent: req.headers.get("user-agent") || "unknown",
+        });
 
         if (!result.success) {
             return NextResponse.json(

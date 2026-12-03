@@ -36,6 +36,7 @@ export default function DismantleStatusModal({
     const [failureReason, setFailureReason] = useState(task.failure_reason || "");
     const [technicianName, setTechnicianName] = useState(task.technician_name || "Teknisi Lapangan");
     const [evidencePhoto, setEvidencePhoto] = useState<string | null>(task.evidence_photo_url || null);
+    const [uploadingPhoto, setUploadingPhoto] = useState(false);
     const [saving, setSaving] = useState(false);
 
     if (!isOpen) return null;
@@ -48,11 +49,31 @@ export default function DismantleStatusModal({
         }
     };
 
-    const handlePhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const handlePhotoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
-        if (file) {
-            const preview = URL.createObjectURL(file);
-            setEvidencePhoto(preview);
+        if (!file) return;
+
+        setUploadingPhoto(true);
+        try {
+            const formData = new FormData();
+            formData.append("file", file);
+            formData.append("folder", "dismantles");
+            formData.append("resource", "dismantles");
+
+            const res = await fetch("/api/storage/upload", {
+                method: "POST",
+                body: formData,
+            });
+            const json = await res.json();
+            if (!res.ok || !json.success || !json.proxyUrl) {
+                alert(json.error || "Gagal mengunggah foto bukti ke server.");
+                return;
+            }
+            setEvidencePhoto(json.proxyUrl);
+        } catch (err: unknown) {
+            alert("Gagal mengunggah foto: " + (err instanceof Error ? err.message : String(err)));
+        } finally {
+            setUploadingPhoto(false);
         }
     };
 
@@ -261,11 +282,12 @@ export default function DismantleStatusModal({
                                 <div className="flex items-center gap-2">
                                     <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold cursor-pointer shadow-xs active:scale-95">
                                         <Camera className="h-3.5 w-3.5" />
-                                        <span>Ambil / Upload Foto</span>
+                                        <span>{uploadingPhoto ? "Mengunggah..." : "Ambil / Upload Foto"}</span>
                                         <input
                                             type="file"
-                                            accept="image/*"
+                                            accept="image/jpeg,image/png,image/webp"
                                             capture="environment"
+                                            disabled={uploadingPhoto}
                                             onChange={handlePhotoChange}
                                             className="hidden"
                                         />

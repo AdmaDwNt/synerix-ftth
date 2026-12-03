@@ -29,7 +29,6 @@ import {
   CheckCircle,
   XCircle
 } from "lucide-react";
-import { createClient } from "@/lib/supabase/client";
 import CustomSelect, { SelectOption } from "@/components/ui/CustomSelect";
 import { useSynerixUI } from "@/components/providers/SynerixUIProvider";
 
@@ -267,7 +266,6 @@ function generateMonthOptions(): SelectOption[] {
 }
 
 export default function ShiftsPage() {
-  const supabase = createClient();
   const { toast, snackbar, error: notifyError, warning: notifyWarning, confirm } = useSynerixUI();
   const currentMonthYear = useMemo(() => getCurrentMonthYear(), []);
   const monthOptions = useMemo(() => generateMonthOptions(), []);
@@ -314,50 +312,41 @@ export default function ShiftsPage() {
   const [endDate, setEndDate] = useState("");
   const [reason, setReason] = useState("");
 
-  // Fetch data Roster dari Supabase
+  // Fetch data Roster & Cuti dari Server API
   const fetchRosters = async () => {
     setLoading(true);
     setDbErrorMsg(null);
     try {
-      const { data, error } = await supabase
-        .from("shift_rosters")
-        .select("*")
-        .eq("month_year", selectedMonthYear);
+      const res = await fetch(`/api/shifts?monthYear=${encodeURIComponent(selectedMonthYear)}`);
+      const json = await res.json();
 
-      if (error) {
-        console.warn("Supabase fetch error:", error);
+      if (!res.ok || !json.success || !json.data) {
         setDbStatus("ERROR");
-        setDbErrorMsg(error.message || "Tabel shift_rosters belum dibuat");
+        setDbErrorMsg(json.error || "Gagal memuat data shift.");
         setRosterRows([]);
       } else {
         setDbStatus("CONNECTED");
-        if (data && data.length > 0) {
-          setRosterRows(data as ShiftRosterRow[]);
-        } else {
-          setRosterRows([]);
-        }
+        setRosterRows(Array.isArray(json.data.rosters) ? (json.data.rosters as ShiftRosterRow[]) : []);
       }
     } catch (e: any) {
-      console.warn("Koneksi database gagal:", e);
+      console.warn("Koneksi API shifts gagal:", e);
       setDbStatus("ERROR");
-      setDbErrorMsg(e?.message || "Koneksi database gagal");
+      setDbErrorMsg(e?.message || "Koneksi server gagal");
       setRosterRows([]);
     } finally {
       setLoading(false);
     }
   };
 
-  // Fetch data Pengajuan Cuti dari Supabase
+  // Fetch data Pengajuan Cuti dari Server API
   const fetchLeaves = async () => {
     try {
-      const { data, error } = await supabase
-        .from("shift_leave_requests")
-        .select("*")
-        .order("created_at", { ascending: false });
+      const res = await fetch(`/api/shifts?monthYear=${encodeURIComponent(selectedMonthYear)}`);
+      const json = await res.json();
 
-      if (!error && data) {
+      if (res.ok && json.success && Array.isArray(json.data?.leaves)) {
         setLeaves(
-          data.map((d: any) => ({
+          json.data.leaves.map((d: any) => ({
             id: d.id,
             requestType: d.request_type,
             employeeName: d.employee_name || "Personel",
@@ -371,7 +360,7 @@ export default function ShiftsPage() {
         );
       }
     } catch (err) {
-      console.warn("Could not fetch leaves from Supabase:", err);
+      console.warn("Could not fetch leaves:", err);
     }
   };
 
@@ -444,21 +433,17 @@ export default function ShiftsPage() {
     if (!confirmed) return;
 
     try {
-      const { error } = await supabase
-        .from("shift_rosters")
-        .delete()
-        .eq("id", row.id);
-
-      if (error) {
-        console.warn("Gagal hapus by id di Supabase, mencoba by match:", error);
-        await supabase
-          .from("shift_rosters")
-          .delete()
-          .match({
-            month_year: row.month_year,
-            group_name: row.group_name,
-            employee_name: row.employee_name,
-          });
+      const params = new URLSearchParams({
+        entity: "roster",
+        id: row.id,
+        monthYear: row.month_year,
+        groupName: row.group_name,
+        employeeName: row.employee_name,
+      });
+      const res = await fetch(`/api/shifts?${params.toString()}`, { method: "DELETE" });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || "Gagal menghapus jadwal dari server.");
       }
 
       setRosterRows((prev) => prev.filter((r) => r.id !== row.id));
@@ -473,9 +458,9 @@ export default function ShiftsPage() {
     setFormEmployeeName(empName);
     const formattedMonth = formMonthYear.toUpperCase().trim();
     const existingRow = rosterRows.find(
-      (r) => r.month_year === formattedMonth && 
-             r.group_name === formGroupName && 
-             r.employee_name === empName
+      (r) => r.month_year === formattedMonth &&
+        r.group_name === formGroupName &&
+        r.employee_name === empName
     );
 
     if (existingRow) {
@@ -523,9 +508,9 @@ export default function ShiftsPage() {
 
       // Cek apakah karyawan ini sudah ada di state
       const existingRow = rosterRows.find(
-        (r) => r.month_year === formattedMonth && 
-               r.group_name === formGroupName && 
-               r.employee_name === formattedName
+        (r) => r.month_year === formattedMonth &&
+          r.group_name === formGroupName &&
+          r.employee_name === formattedName
       );
 
       const targetId = editingRowId || existingRow?.id || crypto.randomUUID();
@@ -538,27 +523,26 @@ export default function ShiftsPage() {
         daily_shifts: formDailyShifts,
       };
 
-      // Upsert to Supabase
-      const { error } = await supabase.from("shift_rosters").upsert(payload, {
-        onConflict: "month_year,group_name,employee_name"
+      // Upsert melalui Server API
+      const res = await fetch("/api/shifts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ entity: "roster_upsert", row: payload }),
       });
+      const json = await res.json();
 
-      if (error) {
-        console.error("Gagal sinkron ke Supabase:", error);
-        notifyWarning(`Gagal menyimpan ke database Supabase (${error.message}). Jadwal tersimpan di sesi lokal.`, {
-          title: "Penyimpanan Lokal",
-        });
-      } else {
-        setDbStatus("CONNECTED");
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || "Gagal menyimpan jadwal shift.");
       }
+      setDbStatus("CONNECTED");
 
       if (editingRowId || existingRow) {
         setRosterRows((prev) =>
           prev.map((item) =>
             item.id === targetId ||
-            (item.month_year === formattedMonth &&
-              item.employee_name === formattedName &&
-              item.group_name === formGroupName)
+              (item.month_year === formattedMonth &&
+                item.employee_name === formattedName &&
+                item.group_name === formGroupName)
               ? payload
               : item
           )
@@ -588,7 +572,7 @@ export default function ShiftsPage() {
 
   // Modern Cycler Logic for Grid
   const SHIFT_OPTIONS = ["PAGI", "SORE", "SOC", "MALAM", "LIBUR"];
-  
+
   const cycleShift = (dayIndex: number, direction: 1 | -1) => {
     setFormDailyShifts((prev) => {
       const currentVal = prev[String(dayIndex)] || "LIBUR";
@@ -619,10 +603,12 @@ export default function ShiftsPage() {
     // Optimistic UI update
     setRosterRows((prev) => prev.map((r) => (r.id === row.id ? updatedRow : r)));
 
-    // Auto-sync to Supabase in background
+    // Auto-sync via Server API
     try {
-      await supabase.from("shift_rosters").upsert(updatedRow, {
-        onConflict: "month_year,group_name,employee_name",
+      await fetch("/api/shifts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ entity: "roster_upsert", row: updatedRow }),
       });
     } catch (e) {
       console.warn("Quick cycle sync error:", e);
@@ -638,7 +624,7 @@ export default function ShiftsPage() {
       cycleShift(dayIndex, -1);
     } else if (e.key === "Enter") {
       e.preventDefault();
-      handleSaveManualRoster({ preventDefault: () => {} } as React.FormEvent);
+      handleSaveManualRoster({ preventDefault: () => { } } as React.FormEvent);
     }
   };
 
@@ -705,21 +691,16 @@ export default function ShiftsPage() {
       });
 
       if (newParsedRows.length > 0) {
-        try {
-          const { error } = await supabase.from("shift_rosters").upsert(newParsedRows, {
-            onConflict: "month_year,group_name,employee_name"
-          });
-          if (error) {
-            console.error("Gagal simpan import ke Supabase:", error);
-            notifyWarning(`Gagal menyimpan data impor ke database Supabase (${error.message}). Data ditampilkan di sesi lokal.`, {
-              title: "Penyimpanan Lokal",
-            });
-          } else {
-            setDbStatus("CONNECTED");
-          }
-        } catch (err) {
-          console.warn("Gagal simpan ke Supabase, menyimpan lokal:", err);
+        const res = await fetch("/api/shifts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ entity: "roster_upsert", rows: newParsedRows }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json.success) {
+          throw new Error(json.error || "Gagal menyimpan data impor ke database.");
         }
+        setDbStatus("CONNECTED");
 
         // Merge: replace matching group+month, keep other groups/months
         const importMonth = importMonthYearInput.toUpperCase();
@@ -772,13 +753,14 @@ export default function ShiftsPage() {
         status: "PENDING" as const,
       };
 
-      try {
-        const { error } = await supabase
-          .from("shift_leave_requests")
-          .insert(newLeavePayload);
-        if (error) console.warn("Supabase leave insert error:", error);
-      } catch (err) {
-        console.warn("Could not save leave to Supabase:", err);
+      const res = await fetch("/api/shifts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ entity: "leave_create", payload: newLeavePayload }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || "Gagal menyimpan pengajuan cuti.");
       }
 
       await fetchLeaves();
@@ -798,13 +780,15 @@ export default function ShiftsPage() {
   // Update Leave Status (CRUD Update Leave)
   const handleUpdateLeaveStatus = async (id: string, newStatus: "APPROVED" | "REJECTED") => {
     try {
-      const { error } = await supabase
-        .from("shift_leave_requests")
-        .update({ status: newStatus, updated_at: new Date().toISOString() })
-        .eq("id", id);
+      const res = await fetch("/api/shifts", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ entity: "leave_status", id, status: newStatus }),
+      });
+      const json = await res.json();
 
-      if (error) {
-        console.warn("Failed to update leave in Supabase:", error);
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || "Gagal memperbarui status cuti.");
       }
       setLeaves((prev) =>
         prev.map((l) => (l.id === id ? { ...l, status: newStatus } : l))
@@ -826,7 +810,13 @@ export default function ShiftsPage() {
     if (!confirmed) return;
 
     try {
-      await supabase.from("shift_leave_requests").delete().eq("id", id);
+      const res = await fetch(`/api/shifts?entity=leave&id=${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || "Gagal menghapus pengajuan cuti.");
+      }
       setLeaves((prev) => prev.filter((l) => l.id !== id));
       snackbar("success", "Tiket pengajuan cuti berhasil dihapus.");
     } catch (e: any) {
@@ -1028,23 +1018,21 @@ export default function ShiftsPage() {
       {/* Main Table Controls & Filters */}
       <div className="bg-white rounded-2xl border border-synerix-border p-4 shadow-sm space-y-4">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-3 border-b border-slate-100">
-          
+
           {/* Navigation Tabs (Mobile-Friendly Segmented Bar) */}
           <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
             <button
               type="button"
               onClick={() => setActiveTab("DAILY_LIST")}
-              className={`px-3 py-2 rounded-xl text-xs font-bold transition-all shrink-0 flex items-center gap-1.5 ${
-                activeTab === "DAILY_LIST"
-                  ? "bg-teal-700 text-white shadow-xs"
-                  : "text-slate-600 hover:bg-slate-100 bg-slate-50 border border-slate-200"
-              }`}
+              className={`px-3 py-2 rounded-xl text-xs font-bold transition-all shrink-0 flex items-center gap-1.5 ${activeTab === "DAILY_LIST"
+                ? "bg-teal-700 text-white shadow-xs"
+                : "text-slate-600 hover:bg-slate-100 bg-slate-50 border border-slate-200"
+                }`}
             >
               <CalendarIcon className="h-3.5 w-3.5" />
               <span>Jadwal Harian</span>
-              <span className={`px-1.5 py-0.5 rounded-md text-[9px] font-extrabold ${
-                activeTab === "DAILY_LIST" ? "bg-teal-900/60 text-teal-100" : "bg-teal-100 text-teal-800"
-              }`}>
+              <span className={`px-1.5 py-0.5 rounded-md text-[9px] font-extrabold ${activeTab === "DAILY_LIST" ? "bg-teal-900/60 text-teal-100" : "bg-teal-100 text-teal-800"
+                }`}>
                 Tgl {selectedDay}
               </span>
             </button>
@@ -1052,11 +1040,10 @@ export default function ShiftsPage() {
             <button
               type="button"
               onClick={() => setActiveTab("ROSTER_MATRIX")}
-              className={`px-3 py-2 rounded-xl text-xs font-bold transition-all shrink-0 flex items-center gap-1.5 ${
-                activeTab === "ROSTER_MATRIX"
-                  ? "bg-teal-700 text-white shadow-xs"
-                  : "text-slate-600 hover:bg-slate-100 bg-slate-50 border border-slate-200"
-              }`}
+              className={`px-3 py-2 rounded-xl text-xs font-bold transition-all shrink-0 flex items-center gap-1.5 ${activeTab === "ROSTER_MATRIX"
+                ? "bg-teal-700 text-white shadow-xs"
+                : "text-slate-600 hover:bg-slate-100 bg-slate-50 border border-slate-200"
+                }`}
             >
               <Layers className="h-3.5 w-3.5" />
               <span>Matriks 31 Hari ({filteredRosters.length})</span>
@@ -1065,11 +1052,10 @@ export default function ShiftsPage() {
             <button
               type="button"
               onClick={() => setActiveTab("LEAVE_REQUESTS")}
-              className={`px-3 py-2 rounded-xl text-xs font-bold transition-all shrink-0 flex items-center gap-1.5 ${
-                activeTab === "LEAVE_REQUESTS"
-                  ? "bg-teal-700 text-white shadow-xs"
-                  : "text-slate-600 hover:bg-slate-100 bg-slate-50 border border-slate-200"
-              }`}
+              className={`px-3 py-2 rounded-xl text-xs font-bold transition-all shrink-0 flex items-center gap-1.5 ${activeTab === "LEAVE_REQUESTS"
+                ? "bg-teal-700 text-white shadow-xs"
+                : "text-slate-600 hover:bg-slate-100 bg-slate-50 border border-slate-200"
+                }`}
             >
               <Clock className="h-3.5 w-3.5" />
               <span>Pengajuan Cuti ({leaves.length})</span>
@@ -1104,7 +1090,7 @@ export default function ShiftsPage() {
         {/* TAB 1: JADWAL HARIAN (MOBILE-OPTIMIZED VIEW) */}
         {activeTab === "DAILY_LIST" && (
           <div className="space-y-4">
-            
+
             {/* Horizontal Date Ribbon Carousel */}
             <div className="bg-slate-50/80 p-3 rounded-2xl border border-slate-200 space-y-2">
               <div className="flex items-center justify-between text-xs">
@@ -1137,26 +1123,23 @@ export default function ShiftsPage() {
                       key={d}
                       type="button"
                       onClick={() => setSelectedDay(d)}
-                      className={`flex flex-col items-center justify-center min-w-[46px] py-1.5 px-1 rounded-xl border transition-all shrink-0 cursor-pointer active:scale-95 ${
-                        isSelected
-                          ? "bg-teal-700 text-white border-teal-800 shadow-sm ring-2 ring-teal-500/40"
-                          : isToday
+                      className={`flex flex-col items-center justify-center min-w-[46px] py-1.5 px-1 rounded-xl border transition-all shrink-0 cursor-pointer active:scale-95 ${isSelected
+                        ? "bg-teal-700 text-white border-teal-800 shadow-sm ring-2 ring-teal-500/40"
+                        : isToday
                           ? "bg-teal-50 text-teal-900 border-teal-300 font-bold"
                           : "bg-white text-slate-700 border-slate-200 hover:bg-slate-100"
-                      }`}
+                        }`}
                     >
-                      <span className={`text-[10px] uppercase font-bold ${
-                        isSelected ? "text-teal-200" : isToday ? "text-teal-700" : "text-slate-400"
-                      }`}>
+                      <span className={`text-[10px] uppercase font-bold ${isSelected ? "text-teal-200" : isToday ? "text-teal-700" : "text-slate-400"
+                        }`}>
                         {dayName}
                       </span>
                       <span className="text-sm font-extrabold leading-tight">
                         {d}
                       </span>
                       {isToday && (
-                        <span className={`text-[8px] font-bold mt-0.5 ${
-                          isSelected ? "text-teal-100" : "text-teal-600"
-                        }`}>
+                        <span className={`text-[8px] font-bold mt-0.5 ${isSelected ? "text-teal-100" : "text-teal-600"
+                          }`}>
                           Hari Ini
                         </span>
                       )}
@@ -1185,7 +1168,7 @@ export default function ShiftsPage() {
 
             {/* Group Sections (Clean Vertical Mobile Cards) */}
             <div className="space-y-4">
-              
+
               {/* GROUP 1: TEKNISI */}
               {groupedRosters.TEKNISI.length > 0 && (
                 <div className="space-y-2">
@@ -1382,7 +1365,7 @@ export default function ShiftsPage() {
         {/* TAB 2: SPREADSHEET ROSTER MATRIX VIEW (DIPERBAIKI UNTUK MOBILE) */}
         {activeTab === "ROSTER_MATRIX" && (
           <div className="space-y-2">
-            
+
             {/* Mobile Scroll Hint */}
             <div className="flex items-center justify-between text-[11px] text-slate-500 py-1.5 px-3 bg-slate-50 rounded-xl border border-slate-200">
               <span className="flex items-center gap-1.5 font-semibold text-slate-700">
@@ -1436,7 +1419,7 @@ export default function ShiftsPage() {
                 </thead>
 
                 <tbody className="divide-y divide-slate-200 text-[11px] font-semibold">
-                  
+
                   {/* GROUP 1: NAMA TEKNISI */}
                   {groupedRosters.TEKNISI.length > 0 && (
                     <>
@@ -1655,13 +1638,12 @@ export default function ShiftsPage() {
                       )}
                     </div>
                     <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                        leave.status === "APPROVED"
-                          ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                          : leave.status === "REJECTED"
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${leave.status === "APPROVED"
+                        ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                        : leave.status === "REJECTED"
                           ? "bg-red-50 text-red-700 border-red-200"
                           : "bg-amber-50 text-amber-700 border-amber-200"
-                      }`}
+                        }`}
                     >
                       {leave.status}
                     </span>
@@ -1731,7 +1713,7 @@ export default function ShiftsPage() {
       {isManualModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-3 sm:p-4 overflow-y-auto no-scrollbar">
           <div className="bg-white rounded-2xl max-w-3xl w-full p-5 sm:p-6 shadow-2xl border border-slate-100 animate-in fade-in zoom-in-95 duration-150 max-h-[92vh] overflow-y-auto no-scrollbar">
-            
+
             {/* Modal Header */}
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
               <h3 className="font-bold text-base text-slate-900 flex items-center gap-2">
@@ -1748,7 +1730,7 @@ export default function ShiftsPage() {
             </div>
 
             <form onSubmit={handleSaveManualRoster} className="mt-4 space-y-4 text-xs">
-              
+
               {/* 3 GROUP SELECTION TABS (FORM FOR TEKNISI, NOC, PSG) */}
               <div>
                 <label className="block font-bold text-slate-700 mb-1.5">
@@ -1758,11 +1740,10 @@ export default function ShiftsPage() {
                   <button
                     type="button"
                     onClick={() => setFormGroupName("NAMA TEKNISI")}
-                    className={`p-3 rounded-xl border text-left flex flex-col gap-1 transition-all ${
-                      formGroupName === "NAMA TEKNISI"
-                        ? "bg-teal-700 text-white border-teal-800 shadow-sm ring-2 ring-teal-500/40"
-                        : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
-                    }`}
+                    className={`p-3 rounded-xl border text-left flex flex-col gap-1 transition-all ${formGroupName === "NAMA TEKNISI"
+                      ? "bg-teal-700 text-white border-teal-800 shadow-sm ring-2 ring-teal-500/40"
+                      : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+                      }`}
                   >
                     <span className="font-extrabold text-xs uppercase flex items-center gap-1.5">
                       <Briefcase className="h-4 w-4" /> NAMA TEKNISI
@@ -1775,11 +1756,10 @@ export default function ShiftsPage() {
                   <button
                     type="button"
                     onClick={() => setFormGroupName("NAMA NOC")}
-                    className={`p-3 rounded-xl border text-left flex flex-col gap-1 transition-all ${
-                      formGroupName === "NAMA NOC"
-                        ? "bg-blue-700 text-white border-blue-800 shadow-sm ring-2 ring-blue-500/40"
-                        : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
-                    }`}
+                    className={`p-3 rounded-xl border text-left flex flex-col gap-1 transition-all ${formGroupName === "NAMA NOC"
+                      ? "bg-blue-700 text-white border-blue-800 shadow-sm ring-2 ring-blue-500/40"
+                      : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+                      }`}
                   >
                     <span className="font-extrabold text-xs uppercase flex items-center gap-1.5">
                       <Users className="h-4 w-4" /> NAMA NOC
@@ -1792,11 +1772,10 @@ export default function ShiftsPage() {
                   <button
                     type="button"
                     onClick={() => setFormGroupName("NAMA PESERTA PSG")}
-                    className={`p-3 rounded-xl border text-left flex flex-col gap-1 transition-all ${
-                      formGroupName === "NAMA PESERTA PSG"
-                        ? "bg-amber-600 text-white border-amber-700 shadow-sm ring-2 ring-amber-500/40"
-                        : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
-                    }`}
+                    className={`p-3 rounded-xl border text-left flex flex-col gap-1 transition-all ${formGroupName === "NAMA PESERTA PSG"
+                      ? "bg-amber-600 text-white border-amber-700 shadow-sm ring-2 ring-amber-500/40"
+                      : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+                      }`}
                   >
                     <span className="font-extrabold text-xs uppercase flex items-center gap-1.5">
                       <ShieldCheck className="h-4 w-4" /> NAMA PESERTA PSG
@@ -2000,11 +1979,10 @@ export default function ShiftsPage() {
                   <button
                     type="button"
                     onClick={() => { setImportGroupTab("NAMA TEKNISI"); setImportPasteText(""); }}
-                    className={`p-3 rounded-xl border text-left flex flex-col gap-1 transition-all ${
-                      importGroupTab === "NAMA TEKNISI"
-                        ? "bg-teal-700 text-white border-teal-800 shadow-sm ring-2 ring-teal-500/40"
-                        : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
-                    }`}
+                    className={`p-3 rounded-xl border text-left flex flex-col gap-1 transition-all ${importGroupTab === "NAMA TEKNISI"
+                      ? "bg-teal-700 text-white border-teal-800 shadow-sm ring-2 ring-teal-500/40"
+                      : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+                      }`}
                   >
                     <span className="font-extrabold text-xs uppercase flex items-center gap-1.5">
                       <Briefcase className="h-4 w-4" /> TEKNIS
@@ -2017,11 +1995,10 @@ export default function ShiftsPage() {
                   <button
                     type="button"
                     onClick={() => { setImportGroupTab("NAMA NOC"); setImportPasteText(""); }}
-                    className={`p-3 rounded-xl border text-left flex flex-col gap-1 transition-all ${
-                      importGroupTab === "NAMA NOC"
-                        ? "bg-blue-700 text-white border-blue-800 shadow-sm ring-2 ring-blue-500/40"
-                        : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
-                    }`}
+                    className={`p-3 rounded-xl border text-left flex flex-col gap-1 transition-all ${importGroupTab === "NAMA NOC"
+                      ? "bg-blue-700 text-white border-blue-800 shadow-sm ring-2 ring-blue-500/40"
+                      : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+                      }`}
                   >
                     <span className="font-extrabold text-xs uppercase flex items-center gap-1.5">
                       <Users className="h-4 w-4" /> NOC
@@ -2034,11 +2011,10 @@ export default function ShiftsPage() {
                   <button
                     type="button"
                     onClick={() => { setImportGroupTab("NAMA PESERTA PSG"); setImportPasteText(""); }}
-                    className={`p-3 rounded-xl border text-left flex flex-col gap-1 transition-all ${
-                      importGroupTab === "NAMA PESERTA PSG"
-                        ? "bg-amber-600 text-white border-amber-700 shadow-sm ring-2 ring-amber-500/40"
-                        : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
-                    }`}
+                    className={`p-3 rounded-xl border text-left flex flex-col gap-1 transition-all ${importGroupTab === "NAMA PESERTA PSG"
+                      ? "bg-amber-600 text-white border-amber-700 shadow-sm ring-2 ring-amber-500/40"
+                      : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+                      }`}
                   >
                     <span className="font-extrabold text-xs uppercase flex items-center gap-1.5">
                       <ShieldCheck className="h-4 w-4" /> PSG
@@ -2054,10 +2030,9 @@ export default function ShiftsPage() {
               <div>
                 <label className="block font-bold text-slate-700 mb-1">
                   3. Tempel (Paste) Data Grup{" "}
-                  <span className={`uppercase ${
-                    importGroupTab === "NAMA TEKNISI" ? "text-teal-700" :
+                  <span className={`uppercase ${importGroupTab === "NAMA TEKNISI" ? "text-teal-700" :
                     importGroupTab === "NAMA NOC" ? "text-blue-700" : "text-amber-700"
-                  }`}>
+                    }`}>
                     {importGroupTab === "NAMA TEKNISI" ? "Teknis" : importGroupTab === "NAMA NOC" ? "NOC" : "PSG"}
                   </span>{" "}
                   dari Google Spreadsheet *
@@ -2072,11 +2047,10 @@ export default function ShiftsPage() {
                   placeholder={`Contoh tempelan:\n1\tDAVID ARDIANSYAH\tSOC\tLIBUR\tLIBUR\tMALAM\tMALAM\n2\tPANDU PRADANA\tLIBUR\tLIBUR\tPAGI\tPAGI...`}
                   value={importPasteText}
                   onChange={(e) => setImportPasteText(e.target.value)}
-                  className={`w-full p-3 rounded-xl border font-mono text-[11px] focus:ring-2 focus:outline-none bg-slate-50 ${
-                    importGroupTab === "NAMA TEKNISI" ? "border-teal-300 focus:ring-teal-500" :
+                  className={`w-full p-3 rounded-xl border font-mono text-[11px] focus:ring-2 focus:outline-none bg-slate-50 ${importGroupTab === "NAMA TEKNISI" ? "border-teal-300 focus:ring-teal-500" :
                     importGroupTab === "NAMA NOC" ? "border-blue-300 focus:ring-blue-500" :
-                    "border-amber-300 focus:ring-amber-500"
-                  }`}
+                      "border-amber-300 focus:ring-amber-500"
+                    }`}
                 />
               </div>
 
@@ -2096,11 +2070,10 @@ export default function ShiftsPage() {
                   <button
                     type="submit"
                     disabled={importing}
-                    className={`px-4 py-2 text-xs font-semibold text-white rounded-xl shadow-xs disabled:opacity-50 flex items-center gap-1.5 ${
-                      importGroupTab === "NAMA TEKNISI" ? "bg-teal-700 hover:bg-teal-800" :
+                    className={`px-4 py-2 text-xs font-semibold text-white rounded-xl shadow-xs disabled:opacity-50 flex items-center gap-1.5 ${importGroupTab === "NAMA TEKNISI" ? "bg-teal-700 hover:bg-teal-800" :
                       importGroupTab === "NAMA NOC" ? "bg-blue-700 hover:bg-blue-800" :
-                      "bg-amber-600 hover:bg-amber-700"
-                    }`}
+                        "bg-amber-600 hover:bg-amber-700"
+                      }`}
                   >
                     <Upload className="h-4 w-4" />
                     <span>{importing ? "Memproses..." : `Import Grup ${importGroupTab === "NAMA TEKNISI" ? "Teknis" : importGroupTab === "NAMA NOC" ? "NOC" : "PSG"}`}</span>

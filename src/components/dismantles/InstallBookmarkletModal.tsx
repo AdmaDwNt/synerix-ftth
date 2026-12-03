@@ -6,7 +6,6 @@ import {
     Copy,
     Check,
     X,
-    ExternalLink,
     Zap,
     HelpCircle,
     CheckCircle2,
@@ -24,14 +23,18 @@ export default function InstallBookmarkletModal({
     onClose,
 }: InstallBookmarkletModalProps) {
     const [copied, setCopied] = useState(false);
+    const [ingestToken, setIngestToken] = useState("");
     const [selectedTab, setSelectedTab] = useState<"CHROME" | "SAFARI">("CHROME");
     const [testStatus, setTestStatus] = useState<"IDLE" | "LOADING" | "SUCCESS" | "ERROR">("IDLE");
     const [testMessage, setTestMessage] = useState("");
 
     if (!isOpen) return null;
 
-    // Kode Bookmarklet JavaScript Mobile (Minified & Ready to paste)
-    const bookmarkletCode = `javascript:(function(){const API_URL='https://synerix-ftth.vercel.app/api/dismantles/ingest';const INGEST_SECRET='synerix-ftth-secret-2026';const showToast=(msg,isError=false)=>{const el=document.createElement('div');el.style.position='fixed';el.style.bottom='24px';el.style.left='50%';el.style.transform='translateX(-50%)';el.style.backgroundColor=isError?'#EF4444':'#0D9488';el.style.color='#FFFFFF';el.style.padding='12px 20px';el.style.borderRadius='14px';el.style.boxShadow='0 10px 30px rgba(0,0,0,0.35)';el.style.fontFamily='system-ui,sans-serif';el.style.fontSize='13px';el.style.fontWeight='600';el.style.zIndex='999999';el.style.maxWidth='90%';el.style.textAlign='center';el.innerText=msg;document.body.appendChild(el);setTimeout(()=>el.remove(),4000);};showToast('⏳ Mengekstrak data Billingnesia...');let payload={ticket_id:'',customer_id:'',customer_name:'',phone_number:'',address:'',latitude:null,longitude:null,unpaid_amount:0,billing_url:window.location.href,device_type:'ONT ZTE F609',auto_ingested:true};const ticketMatch=window.location.href.match(/TKT\\d+/i)||document.body.innerText.match(/TKT\\d+/i);if(ticketMatch)payload.ticket_id=ticketMatch[0].toUpperCase();const cidMatch=document.body.innerText.match(/\\b\\d{10,13}\\b/);if(cidMatch)payload.customer_id=cidMatch[0];const nameSelector=document.querySelector('h1,h2,h3,.card-title,.customer-name,[data-field=\"customer_name\"]');if(nameSelector){let raw=nameSelector.innerText;if(raw.includes('-'))raw=raw.split('-')[1];payload.customer_name=raw.replace(/Detail Pelanggan|Tiket/gi,'').trim();}const phoneMatch=document.body.innerText.match(/\\b(08\\d{8,11}|628\\d{8,11})\\b/);if(phoneMatch)payload.phone_number=phoneMatch[0];const bodyText=document.body.innerText;const addrMatch=bodyText.match(/(jalan|jl\\.|dusun|desa|kecamatan|kelurahan|komplek|perum)[\\s\\S]*?(?=\\b(MARKETER|COMMITMENT|SERVER|KOMITMEN|PAKET|TAGIHAN|STATUS)\\b|$)/i);if(addrMatch){payload.address=addrMatch[0].replace(/\\n+/g,' ').replace(/\\s{2,}/g,' ').trim();}let totalUnpaid=0;const tableRows=Array.from(document.querySelectorAll('tr,.invoice-row,.card'));tableRows.forEach(row=>{const text=row.innerText.toUpperCase();if(text.includes('JATUH TEMPO')||text.includes('UNPAID')||text.includes('BELUM BAYAR')){const nominalMatch=row.innerText.match(/Rp\\s*([\\d.,]+)/i);if(nominalMatch){const cleanNumber=parseInt(nominalMatch[1].replace(/[^0-9]/g,''),10);if(!isNaN(cleanNumber))totalUnpaid+=cleanNumber;}}});payload.unpaid_amount=totalUnpaid;const mapLinks=Array.from(document.querySelectorAll('a[href*=\"google.com/maps\"],a[href*=\"maps.google.com\"],a[href*=\"maps.app.goo.gl\"]'));for(let a of mapLinks){const match=a.href.match(/@(-?\\d+\\.\\d+),(-?\\d+\\.\\d+)/)||a.href.match(/q=(-?\\d+\\.\\d+),(-?\\d+\\.\\d+)/)||a.href.match(/query=(-?\\d+\\.\\d+),(-?\\d+\\.\\d+)/);if(match){payload.latitude=parseFloat(match[1]);payload.longitude=parseFloat(match[2]);break;}}if(!payload.ticket_id&&!payload.customer_id){showToast('❌ Tidak menemukan Ticket ID / Customer ID!',true);return;}fetch(API_URL,{method:'POST',headers:{'Content-Type':'application/json','x-synerix-ingest-secret':INGEST_SECRET},body:JSON.stringify(payload)}).then(r=>r.json()).then(res=>{if(res.success){if(navigator.vibrate)navigator.vibrate([100,50,100]);showToast('✅ Berhasil dikirim ke Synerix!\\nCluster: '+res.data.cluster_name+' | Tunggakan: Rp '+Number(res.data.unpaid_amount).toLocaleString('id-ID'));}else{showToast('❌ Ingest Gagal: '+(res.error||'Server error'),true);}}).catch(e=>{showToast('❌ Gagal terhubung ke Synerix: '+e.message,true);});})();`;
+    const appOrigin = typeof window !== "undefined" ? window.location.origin : "";
+    const effectiveToken = ingestToken.trim() || "PASTE_TOKEN_INGEST_SXI_ANDA";
+
+    // Kode Bookmarklet JavaScript Mobile (menggunakan Token Ingest Per-User dari Superadmin)
+    const bookmarkletCode = `javascript:(function(){const API_URL='${appOrigin}/api/dismantles/ingest';const INGEST_TOKEN='${effectiveToken}';const showToast=(msg,isError=false)=>{const el=document.createElement('div');el.style.position='fixed';el.style.bottom='24px';el.style.left='50%';el.style.transform='translateX(-50%)';el.style.backgroundColor=isError?'#EF4444':'#0D9488';el.style.color='#FFFFFF';el.style.padding='12px 20px';el.style.borderRadius='14px';el.style.boxShadow='0 10px 30px rgba(0,0,0,0.35)';el.style.fontFamily='system-ui,sans-serif';el.style.fontSize='13px';el.style.fontWeight='600';el.style.zIndex='999999';el.style.maxWidth='90%';el.style.textAlign='center';el.innerText=msg;document.body.appendChild(el);setTimeout(()=>el.remove(),4000);};if(!INGEST_TOKEN||INGEST_TOKEN.indexOf('sxi_')!==0){showToast('❌ Isi Token Ingest sxi_ milik Anda pada bookmarklet!',true);return;}showToast('⏳ Mengekstrak data Billingnesia...');let payload={ticket_id:'',customer_id:'',customer_name:'',phone_number:'',address:'',latitude:null,longitude:null,unpaid_amount:0,billing_url:window.location.href,device_type:'ONT ZTE F609',auto_ingested:true};const ticketMatch=window.location.href.match(/TKT\\d+/i)||document.body.innerText.match(/TKT\\d+/i);if(ticketMatch)payload.ticket_id=ticketMatch[0].toUpperCase();const cidMatch=document.body.innerText.match(/\\b\\d{10,13}\\b/);if(cidMatch)payload.customer_id=cidMatch[0];const nameSelector=document.querySelector('h1,h2,h3,.card-title,.customer-name,[data-field=\"customer_name\"]');if(nameSelector){let raw=nameSelector.innerText;if(raw.includes('-'))raw=raw.split('-')[1];payload.customer_name=raw.replace(/Detail Pelanggan|Tiket/gi,'').trim();}const phoneMatch=document.body.innerText.match(/\\b(08\\d{8,11}|628\\d{8,11})\\b/);if(phoneMatch)payload.phone_number=phoneMatch[0];const bodyText=document.body.innerText;const addrMatch=bodyText.match(/(jalan|jl\\.|dusun|desa|kecamatan|kelurahan|komplek|perum)[\\s\\S]*?(?=\\b(MARKETER|COMMITMENT|SERVER|KOMITMEN|PAKET|TAGIHAN|STATUS)\\b|$)/i);if(addrMatch){payload.address=addrMatch[0].replace(/\\n+/g,' ').replace(/\\s{2,}/g,' ').trim();}let totalUnpaid=0;const tableRows=Array.from(document.querySelectorAll('tr,.invoice-row,.card'));tableRows.forEach(row=>{const text=row.innerText.toUpperCase();if(text.includes('JATUH TEMPO')||text.includes('UNPAID')||text.includes('BELUM BAYAR')){const nominalMatch=row.innerText.match(/Rp\\s*([\\d.,]+)/i);if(nominalMatch){const cleanNumber=parseInt(nominalMatch[1].replace(/[^0-9]/g,''),10);if(!isNaN(cleanNumber))totalUnpaid+=cleanNumber;}}});payload.unpaid_amount=totalUnpaid;const mapLinks=Array.from(document.querySelectorAll('a[href*=\"google.com/maps\"],a[href*=\"maps.google.com\"],a[href*=\"maps.app.goo.gl\"]'));for(let a of mapLinks){const match=a.href.match(/@(-?\\d+\\.\\d+),(-?\\d+\\.\\d+)/)||a.href.match(/q=(-?\\d+\\.\\d+),(-?\\d+\\.\\d+)/)||a.href.match(/query=(-?\\d+\\.\\d+),(-?\\d+\\.\\d+)/);if(match){payload.latitude=parseFloat(match[1]);payload.longitude=parseFloat(match[2]);break;}}if(!payload.ticket_id&&!payload.customer_id){showToast('❌ Tidak menemukan Ticket ID / Customer ID!',true);return;}fetch(API_URL,{method:'POST',headers:{'Content-Type':'application/json','x-synerix-ingest-token':INGEST_TOKEN},body:JSON.stringify(payload)}).then(r=>r.json()).then(res=>{if(res.success){if(navigator.vibrate)navigator.vibrate([100,50,100]);showToast('✅ Berhasil dikirim ke Synerix!\\nCluster: '+res.data.cluster_name+' | Tunggakan: Rp '+Number(res.data.unpaid_amount).toLocaleString('id-ID'));}else{showToast('❌ Ingest Gagal: '+(res.error||'Server error'),true);}}).catch(e=>{showToast('❌ Gagal terhubung ke Synerix: '+e.message,true);});})();`;
 
     const handleCopy = () => {
         navigator.clipboard.writeText(bookmarkletCode);
@@ -39,24 +42,26 @@ export default function InstallBookmarkletModal({
         setTimeout(() => setCopied(false), 3000);
     };
 
-    // Test Ingest Simulator
+    // Test Ingest Simulator (menggunakan sesi login aktif atau token ingest per-user jika diisi)
     const handleRunTest = async () => {
         setTestStatus("LOADING");
         setTestMessage("Menguji koneksi ke endpoint Synerix...");
         try {
+            const headers: Record<string, string> = { "Content-Type": "application/json" };
+            if (ingestToken.trim()) {
+                headers["x-synerix-ingest-token"] = ingestToken.trim();
+            }
+
             const res = await fetch("/api/dismantles/ingest", {
                 method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    "x-synerix-ingest-secret": "synerix-ftth-secret-2026",
-                },
+                headers,
                 body: JSON.stringify({
                     ticket_id: `TEST-${Date.now().toString().slice(-4)}`,
                     customer_id: "0101TEST9999",
                     customer_name: "Uji Coba Auto-Ingest Mobile",
                     address: "Jl. Lapangan Merdeka No. 1, Purwokerto",
                     unpaid_amount: 150000,
-                    billing_url: "https://synerix-ftth.vercel.app/dismantles",
+                    billing_url: `${appOrigin}/dismantles`,
                     notes: "Tiket pengujian integrasi bookmarklet",
                 }),
             });
@@ -122,6 +127,19 @@ export default function InstallBookmarkletModal({
                                     ✓ Berhasil Disalin!
                                 </span>
                             )}
+                        </div>
+
+                        <div className="space-y-1.5">
+                            <label className="block text-[11px] font-semibold text-slate-700">
+                                Token Ingest Per-User (minta dari Superadmin via menu Kelola User, format sxi_...)
+                            </label>
+                            <input
+                                type="password"
+                                placeholder="Tempel token sxi_... di sini sebelum menyalin script"
+                                value={ingestToken}
+                                onChange={(e) => setIngestToken(e.target.value)}
+                                className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white font-mono text-[11px] focus:outline-none focus:ring-2 focus:ring-teal-500"
+                            />
                         </div>
 
                         <div className="relative">

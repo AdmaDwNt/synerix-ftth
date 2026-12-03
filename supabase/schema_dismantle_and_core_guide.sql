@@ -118,7 +118,7 @@ INSERT INTO public.dismantle_tasks (customer_id, customer_name, phone_number, ad
 VALUES
     ('CUST-KDR-081', 'Bpk. Hendra Pratama', '081234567890', 'Perum Kediri Permai Blok B No. 12', 'Mojoroto', 'ODP-MHS-01', -7.819400, 111.996100, 'QUEUE', 'ZTE F609', 'ZTEGC9812A45'),
     ('CUST-KDR-082', 'Ibu Ratna Dewi', '085712349911', 'Jl. KH. Wachid Hasyim No. 44', 'Mojoroto', 'ODP-MHS-01', -7.821100, 111.998500, 'IN_PROGRESS', 'Huawei HG8245H5', '48575443ABC1'),
-    ('CUST-KDR-095', 'Bp. Anton Wijaya', '082199887766', 'Perum Pesantren Asri Blok C-05', 'Pesantren', 'ODP-PST-03', -7.836200, 112.033500, 'QUEUE', 'Fiberhome HG6243C', 'FHTT98347102'),
+    ('CUST-KDR-095', 'Bp. Anton Wijaya', '082199887766', 'Perum Pesantren Asri Blok C-05', 'Pesantren', 'ODP-PST-03', -7.836200, 112.033500, 'QUEUE', 'Fiberhome HG6243C', 'FHTT98347102');
 -- 6. TABEL: NETWORK NODES (GEOGRAPHIC GIS MAPPING TAGGING)
 CREATE TABLE IF NOT EXISTS public.network_nodes (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

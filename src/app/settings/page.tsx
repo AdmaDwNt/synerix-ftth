@@ -57,9 +57,10 @@ interface StagingItem {
 
 interface FeatureFlag {
     key: string;
-    name: string;
+    label?: string;
+    name?: string;
     description: string;
-    category: string;
+    category?: string;
     is_enabled: boolean;
     is_beta: boolean;
     updated_at?: string;
@@ -155,13 +156,15 @@ export default function SettingsPage() {
                 body: JSON.stringify({ baseUrl: scraperConfig.baseUrl }),
             });
             const json = await res.json();
+            const statusCode = json.status_code ?? json.status ?? 200;
+            const latencyMs = json.latency_ms ?? json.latencyMs ?? 0;
             setTestResult({
                 testing: false,
-                success: json.reachable,
+                success: Boolean(json.reachable),
                 message: json.reachable
-                    ? `Koneksi berhasil! Status: ${json.status || 200} OK, Latensi: ${json.latencyMs || 0} ms`
-                    : `Gagal terhubung: ${json.error || "Server tidak merespons"}`,
-                latency: json.latencyMs,
+                    ? `Koneksi berhasil! Status: ${statusCode} OK, Latensi: ${latencyMs} ms`
+                    : `Gagal terhubung: ${json.message || json.error || "Server tidak merespons"}`,
+                latency: latencyMs,
             });
         } catch (e: any) {
             setTestResult({
@@ -714,7 +717,7 @@ export default function SettingsPage() {
                                         <div className="space-y-1">
                                             <div className="flex items-center gap-2">
                                                 <h4 className="font-bold text-xs text-slate-900">
-                                                    {flag.name}
+                                                    {flag.label || flag.name || flag.key}
                                                 </h4>
                                                 {flag.is_beta ? (
                                                     <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-cyan-100 text-cyan-800 border border-cyan-200">

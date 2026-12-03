@@ -3,7 +3,6 @@
 import { useState, useEffect, useCallback } from "react";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
-import { createClient } from "@/lib/supabase/client";
 import { DismantleTask } from "@/lib/types/dismantle";
 import { getGoogleMapsUrl } from "@/lib/ftth/distance";
 import { resolveDisplayPhone } from "@/lib/utils/phoneHelper";
@@ -105,8 +104,6 @@ export default function CustomerDetailPage() {
     const [scraping, setScraping] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
-    const supabase = createClient();
-
     // Build customer data from task + metadata + live scrape
     const buildCustomerData = useCallback(
         (task: DismantleTask, scrapedData?: BillingnesiaScrapedData | null): CustomerFullData => {
@@ -189,13 +186,12 @@ export default function CustomerDetailPage() {
             setError(null);
 
             try {
-                // 1. Fetch from Supabase jika ada di dismantle_tasks
-                const { data: tasks } = await supabase
-                    .from("dismantle_tasks")
-                    .select("*")
-                    .eq("customer_id", customerId)
-                    .order("created_at", { ascending: false })
-                    .limit(1);
+                // 1. Fetch dari Server API jika ada di dismantle_tasks
+                const taskRes = await fetch(
+                    `/api/dismantles?customerId=${encodeURIComponent(customerId)}&limit=1`
+                );
+                const taskJson = await taskRes.json().catch(() => null);
+                const tasks = taskJson?.success && Array.isArray(taskJson.data) ? taskJson.data : [];
 
                 const task = tasks && tasks.length > 0
                     ? (tasks[0] as DismantleTask)
@@ -253,7 +249,7 @@ export default function CustomerDetailPage() {
         };
 
         load();
-    }, [customerId, supabase, buildCustomerData]);
+    }, [customerId, buildCustomerData]);
 
     if (loading) {
         return (

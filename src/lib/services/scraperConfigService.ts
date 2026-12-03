@@ -1,4 +1,7 @@
-import { createClient } from "@supabase/supabase-js";
+import http from "node:http";
+import https from "node:https";
+import { getSupabaseAdminClient } from "@/lib/supabase/server";
+import { validateExternalUrl } from "@/lib/security/ssrfGuard";
 
 export interface ScraperConfig {
     id?: string;
@@ -10,7 +13,7 @@ export interface ScraperConfig {
     ticket_detail_endpoint: string;
     timeout_ms: number;
     request_interval_ms: number;
-    auth_credentials?: Record<string, any>;
+    auth_credentials?: Record<string, unknown>;
     is_active: boolean;
     last_tested_at?: string;
     last_test_status?: "SUCCESS" | "FAILED";
@@ -29,25 +32,23 @@ export const DEFAULT_SCRAPER_CONFIG: ScraperConfig = {
     is_active: true,
 };
 
-function getSupabaseServerClient() {
-    const url = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-    const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
-    return createClient(url, key, { auth: { persistSession: false } });
-}
-
 /**
- * Mengambil konfigurasi scraper aktif dari database Supabase (dengan fallback ke .env)
+ * Mengambil konfigurasi scraper aktif dari database Supabase (dengan fallback ke .env).
  */
 export async function getActiveScraperConfig(targetName: string = "BILLINGNESIA"): Promise<ScraperConfig> {
     try {
-        const supabase = getSupabaseServerClient();
+        const supabase = getSupabaseAdminClient();
         const { data, error } = await supabase
             .from("scraper_configs")
             .select("*")
             .eq("target_name", targetName)
             .maybeSingle();
 
-        if (data && !error) {
+        if (error) {
+            throw error;
+        }
+
+        if (data) {
             return {
                 ...DEFAULT_SCRAPER_CONFIG,
                 ...data,
@@ -55,7 +56,7 @@ export async function getActiveScraperConfig(targetName: string = "BILLINGNESIA"
             };
         }
     } catch (err) {
-        console.warn("Gagal mengambil konfigurasi scraper dari DB, menggunakan fallback default:", err);
+        console.warn("Gagal mengambil konfigurasi scraper dari DB, menggunakan default env:", err);
     }
 
     return {
@@ -65,33 +66,34 @@ export async function getActiveScraperConfig(targetName: string = "BILLINGNESIA"
 }
 
 /**
- * Menyimpan pembaruan konfigurasi scraper ke database Supabase
+ * Menyimpan pembaruan konfigurasi scraper ke database Supabase setelah validasi SSRF.
  */
 export async function updateScraperConfig(
     config: Partial<ScraperConfig>,
     updatedBy?: string
 ): Promise<{ success: boolean; data?: ScraperConfig; error?: string }> {
     try {
-        const supabase = getSupabaseServerClient();
         const cleanBaseUrl = (config.base_url || DEFAULT_SCRAPER_CONFIG.base_url).replace(/\/+$/, "");
 
-        const payload: Record<string, any> = {
+        // Validasi anti-SSRF sebelum menyimpan URL ke konfigurasi
+        await validateExternalUrl(cleanBaseUrl, {
+            allowHttp: process.env.ALLOW_HTTP_SCRAPER === "true",
+        });
+
+        const supabase = getSupabaseAdminClient();
+        const payload: Record<string, unknown> = {
             target_name: config.target_name || "BILLINGNESIA",
             base_url: cleanBaseUrl,
             search_endpoint: config.search_endpoint || DEFAULT_SCRAPER_CONFIG.search_endpoint,
             dismantle_endpoint: config.dismantle_endpoint || DEFAULT_SCRAPER_CONFIG.dismantle_endpoint,
             detail_endpoint: config.detail_endpoint || DEFAULT_SCRAPER_CONFIG.detail_endpoint,
             ticket_detail_endpoint: config.ticket_detail_endpoint || DEFAULT_SCRAPER_CONFIG.ticket_detail_endpoint,
-            timeout_ms: config.timeout_ms || 30000,
-            request_interval_ms: config.request_interval_ms || 500,
+            timeout_ms: Math.min(Math.max(Number(config.timeout_ms) || 30000, 3000), 60000),
+            request_interval_ms: Math.min(Math.max(Number(config.request_interval_ms) || 500, 100), 10000),
             is_active: config.is_active !== undefined ? config.is_active : true,
             updated_by: updatedBy || "Superadmin",
             updated_at: new Date().toISOString(),
         };
-
-        if (config.auth_credentials) {
-            payload.auth_credentials = config.auth_credentials;
-        }
 
         const { data, error } = await supabase
             .from("scraper_configs")
@@ -104,14 +106,17 @@ export async function updateScraperConfig(
         }
 
         return { success: true, data };
-    } catch (err: any) {
+    } catch (err: unknown) {
         console.error("Gagal menyimpan konfigurasi scraper ke DB:", err);
-        return { success: false, error: err?.message || "Gagal menyimpan konfigurasi ke database." };
+        return {
+            success: false,
+            error: err instanceof Error ? err.message : "Gagal menyimpan konfigurasi ke database.",
+        };
     }
 }
 
 /**
- * Melakukan uji konektivitas ke Domain/Base URL Billingnesia
+ * Uji konektivitas ke Domain/Base URL Billingnesia dengan proteksi SSRF & TLS ketat.
  */
 export async function testBillingnesiaConnection(baseUrl?: string): Promise<{
     reachable: boolean;
@@ -119,60 +124,93 @@ export async function testBillingnesiaConnection(baseUrl?: string): Promise<{
     status_code?: number;
     message: string;
 }> {
-    const targetUrl = (baseUrl || (await getActiveScraperConfig()).base_url).replace(/\/+$/, "");
+    const rawTarget = (baseUrl || (await getActiveScraperConfig()).base_url).replace(/\/+$/, "");
     const startTime = Date.now();
 
     try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 10000);
-
-        const res = await fetch(`${targetUrl}/login`, {
-            method: "GET",
-            headers: {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SynerixConnectionChecker/2.0",
-                "x-synerix-internal-call": "true",
-            },
-            signal: controller.signal,
+        // Validasi anti-SSRF ketat (protokol HTTPS, blokir localhost & private IP)
+        const { url: validatedUrl } = await validateExternalUrl(rawTarget, {
+            allowHttp: process.env.ALLOW_HTTP_SCRAPER === "true",
         });
 
-        clearTimeout(timeoutId);
+        const testEndpoint = `${validatedUrl.origin}/login`;
+        const isHttps = validatedUrl.protocol === "https:";
+        const caCert = process.env.BILLINGNESIA_CA_CERT;
+
+        const statusCode = await new Promise<number>((resolve, reject) => {
+            const client = isHttps ? https : http;
+            const req = client.request(
+                testEndpoint,
+                {
+                    method: "GET",
+                    timeout: 10000,
+                    ...(isHttps ? { rejectUnauthorized: true, ca: caCert ? [caCert] : undefined } : {}),
+                    headers: {
+                        "User-Agent": "SynerixConnectionChecker/2.0",
+                        Accept: "text/html,application/xhtml+xml",
+                    },
+                },
+                (res) => {
+                    // Tolak redirect ke host berbeda
+                    if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+                        const redir = new URL(res.headers.location, testEndpoint);
+                        if (redir.hostname.toLowerCase() !== validatedUrl.hostname.toLowerCase()) {
+                            res.destroy();
+                            reject(new Error("Redirect ke host berbeda diblokir demi keamanan."));
+                            return;
+                        }
+                    }
+
+                    // Batasi pembacaan body hanya sampai 256KB saat test koneksi
+                    let received = 0;
+                    res.on("data", (chunk: Buffer) => {
+                        received += chunk.length;
+                        if (received > 256 * 1024) {
+                            res.destroy();
+                        }
+                    });
+                    res.on("end", () => resolve(res.statusCode || 200));
+                    res.on("close", () => resolve(res.statusCode || 200));
+                }
+            );
+            req.on("timeout", () => {
+                req.destroy();
+                reject(new Error("Koneksi timeout (>10 detik)."));
+            });
+            req.on("error", (err) => reject(err));
+            req.end();
+        });
+
         const latency = Date.now() - startTime;
-
-        const reachable = res.status < 500;
+        const reachable = statusCode < 500;
         const message = reachable
-            ? `Koneksi berhasil! Server merespons dalam ${latency}ms (HTTP ${res.status}).`
-            : `Server merespons dengan kesalahan HTTP ${res.status}.`;
+            ? `Koneksi berhasil! Server merespons dalam ${latency}ms (HTTP ${statusCode}).`
+            : `Server merespons dengan kesalahan HTTP ${statusCode}.`;
 
-        // Simpan hasil tes ke database jika memungkinkan
-        try {
-            const supabase = getSupabaseServerClient();
-            await supabase
-                .from("scraper_configs")
-                .update({
-                    last_tested_at: new Date().toISOString(),
-                    last_test_status: reachable ? "SUCCESS" : "FAILED",
-                    last_test_message: message,
-                })
-                .eq("target_name", "BILLINGNESIA");
-        } catch {}
+        const supabase = getSupabaseAdminClient();
+        await supabase
+            .from("scraper_configs")
+            .update({
+                last_tested_at: new Date().toISOString(),
+                last_test_status: reachable ? "SUCCESS" : "FAILED",
+                last_test_message: message,
+            })
+            .eq("target_name", "BILLINGNESIA");
 
         return {
             reachable,
             latency_ms: latency,
-            status_code: res.status,
+            status_code: statusCode,
             message,
         };
-    } catch (err: any) {
+    } catch (err: unknown) {
         const latency = Date.now() - startTime;
-        const isAbort = err?.name === "AbortError";
-        const message = isAbort
-            ? "Koneksi timeout (lebih dari 10 detik). Domain tidak dapat dijangkau."
-            : `Gagal terhubung ke ${targetUrl}: ${err?.message || "Jaringan tidak tersedia"}`;
+        const message = err instanceof Error ? err.message : "Jaringan tidak tersedia.";
 
         return {
             reachable: false,
             latency_ms: latency,
-            message,
+            message: `Uji koneksi gagal: ${message}`,
         };
     }
 }
