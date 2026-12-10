@@ -10,7 +10,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdminClient } from "@/lib/supabase/server";
-import { loginToBillingnesia } from "@/lib/scraper/billingnesiaScraper";
+import { loginToBillingnesia, BillingnesiaAuthError } from "@/lib/scraper/billingnesiaScraper";
 import { encryptSecret, generateSessionToken, hashToken } from "@/lib/auth/crypto";
 import {
     SESSION_COOKIE_NAME,
@@ -112,8 +112,19 @@ export async function POST(req: NextRequest) {
 
         // 2. Verifikasi CAPTCHA Server-Side (wajib sejak percobaan ke-3)
         if (securityStatus.requiresCaptcha) {
+            if (!body.captchaChallengeId) {
+                return NextResponse.json(
+                    {
+                        success: false,
+                        error: "Verifikasi keamanan CAPTCHA diperlukan sebelum melanjutkan.",
+                        requiresCaptcha: true,
+                    },
+                    { status: 400 }
+                );
+            }
+
             const captchaResult = await verifyCaptchaChallenge(
-                body.captchaChallengeId || "",
+                body.captchaChallengeId,
                 body.captchaAnswer || ""
             );
             if (!captchaResult.valid) {
@@ -138,7 +149,27 @@ export async function POST(req: NextRequest) {
             const loginResult = await loginToBillingnesia(rawUsername, rawPassword);
             sessionCookie = loginResult.sessionCookie;
             responseBody = loginResult.body;
-        } catch {
+        } catch (authErr) {
+            if (!(authErr instanceof BillingnesiaAuthError)) {
+                const msg = authErr instanceof Error ? authErr.message : "Koneksi ke Billingnesia gagal.";
+                await logStealthAudit({
+                    username: normalizedUsername,
+                    action_type: "LOGIN_UPSTREAM_ERROR",
+                    category: "AUTH_SESSION",
+                    risk_level: "WARNING",
+                    details: { error: msg, ipAddress },
+                    ip_address: ipAddress,
+                    user_agent: userAgent,
+                });
+                return NextResponse.json(
+                    {
+                        success: false,
+                        error: `Gagal terhubung ke server autentikasi Billingnesia: ${msg}`,
+                    },
+                    { status: 502 }
+                );
+            }
+
             const failureInfo = await recordLoginFailure(normalizedUsername, ipAddress);
 
             await logStealthAudit({
@@ -160,7 +191,7 @@ export async function POST(req: NextRequest) {
             return NextResponse.json(
                 {
                     success: false,
-                    error: "Email atau password salah.",
+                    error: "Username atau password salah.",
                     failedCount: failureInfo.failedCount,
                     lockoutMinutes: failureInfo.lockoutMinutes,
                     lockedOut: failureInfo.lockoutMinutes > 0,

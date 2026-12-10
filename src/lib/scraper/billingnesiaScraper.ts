@@ -8,6 +8,19 @@ import http from "node:http";
 import { URL } from "node:url";
 import { getActiveScraperConfig } from "@/lib/services/scraperConfigService";
 import { validateExternalUrl } from "@/lib/security/ssrfGuard";
+import {
+    createStrictHttpsAgent,
+    getCachedIntermediates,
+    isIncompleteChainTlsError,
+    resolveAiaIntermediatesForHost,
+} from "@/lib/security/tlsAgent";
+
+export class BillingnesiaAuthError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "BillingnesiaAuthError";
+    }
+}
 
 export async function resolveBillingnesiaBaseUrl(customUrl?: string): Promise<string> {
     if (customUrl && customUrl.trim()) return customUrl.trim().replace(/\/+$/, "");
@@ -189,20 +202,6 @@ let lastLoginTime: number = 0;
 const SESSION_CACHE_TTL_MS = 10 * 60 * 1000; // 10 menit TTL (lebih pendek untuk serverless)
 const MAX_RESPONSE_BYTES = 5 * 1024 * 1024; // Batas maksimal response 5MB
 
-/**
- * Membuat HTTPS Agent baru dengan verifikasi TLS aktif.
- * Mendukung custom CA PEM via BILLINGNESIA_CA_CERT jika server memakai sertifikat internal.
- */
-function createAgent(): https.Agent {
-    const caCert = process.env.BILLINGNESIA_CA_CERT;
-    return new https.Agent({
-        rejectUnauthorized: true,
-        ca: caCert ? [caCert] : undefined,
-        keepAlive: false,
-        timeout: 9000,
-    });
-}
-
 interface HttpResponse {
     statusCode: number;
     headers: http.IncomingHttpHeaders;
@@ -211,7 +210,7 @@ interface HttpResponse {
 
 /**
  * Helper HTTP request wrapper untuk Node.js dengan proteksi SSRF, batas ukuran response,
- * dan pencegahan kebocoran cookie pada redirect lintas host.
+ * verifikasi TLS ketat (dengan dukungan AIA intermediate chain), dan redirect lock.
  */
 async function requestUrl(
     targetUrl: string,
@@ -221,125 +220,143 @@ async function requestUrl(
         body?: string;
         maxRedirects?: number;
         allowedHostname?: string;
+        retriedAia?: boolean;
     } = {}
 ): Promise<HttpResponse> {
-    const { method = "GET", headers = {}, body, maxRedirects = 5 } = options;
+    const { method = "GET", headers = {}, body, maxRedirects = 5, retriedAia = false } = options;
 
     const { url: parsed, hostname } = await validateExternalUrl(targetUrl, {
         allowHttp: process.env.ALLOW_HTTP_SCRAPER === "true",
         allowedHosts: options.allowedHostname ? [options.allowedHostname] : undefined,
     });
 
-    return new Promise((resolve, reject) => {
-        const isHttps = parsed.protocol === "https:";
-        const client = isHttps ? https : http;
+    const isHttps = parsed.protocol === "https:";
+    const port = parsed.port ? Number(parsed.port) : isHttps ? 443 : 80;
+    const cachedCas = isHttps ? getCachedIntermediates(hostname, port) : [];
 
-        const requestHeaders: Record<string, string | number> = {
-            "User-Agent":
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            ...headers,
-        };
+    const executeRequest = (extraCas: string[]): Promise<HttpResponse> =>
+        new Promise((resolve, reject) => {
+            const client = isHttps ? https : http;
 
-        if (body) {
-            requestHeaders["Content-Length"] = Buffer.byteLength(body);
-        }
+            const requestHeaders: Record<string, string | number> = {
+                "User-Agent":
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                ...headers,
+            };
 
-        const reqOptions: https.RequestOptions = {
-            hostname: parsed.hostname,
-            port: parsed.port || (isHttps ? 443 : 80),
-            path: parsed.pathname + parsed.search,
-            method,
-            headers: requestHeaders,
-            agent: isHttps ? createAgent() : undefined,
-            timeout: 9000, // 9 detik — di bawah batas Vercel Hobby (10s)
-        };
+            if (body) {
+                requestHeaders["Content-Length"] = Buffer.byteLength(body);
+            }
 
-        const req = client.request(reqOptions, (res) => {
-            const chunks: Buffer[] = [];
-            let totalBytes = 0;
+            const reqOptions: https.RequestOptions = {
+                hostname: parsed.hostname,
+                port,
+                path: parsed.pathname + parsed.search,
+                method,
+                headers: requestHeaders,
+                agent: isHttps ? createStrictHttpsAgent(extraCas) : undefined,
+                timeout: 9000, // 9 detik — di bawah batas Vercel Hobby (10s)
+            };
 
-            res.on("data", (chunk: Buffer) => {
-                totalBytes += chunk.length;
-                if (totalBytes > MAX_RESPONSE_BYTES) {
-                    req.destroy();
-                    reject(new Error("Ukuran respons server eksternal melebihi batas aman (5MB)."));
-                    return;
-                }
-                chunks.push(chunk);
-            });
+            const req = client.request(reqOptions, (res) => {
+                const chunks: Buffer[] = [];
+                let totalBytes = 0;
 
-            res.on("end", async () => {
-                const responseBody = Buffer.concat(chunks).toString("utf-8");
-                const statusCode = res.statusCode || 200;
+                res.on("data", (chunk: Buffer) => {
+                    totalBytes += chunk.length;
+                    if (totalBytes > MAX_RESPONSE_BYTES) {
+                        req.destroy();
+                        reject(new Error("Ukuran respons server eksternal melebihi batas aman (5MB)."));
+                        return;
+                    }
+                    chunks.push(chunk);
+                });
 
-                // Handle HTTP redirect (301, 302, 303, 307) — blokir lintas host
-                if (
-                    statusCode >= 300 &&
-                    statusCode < 400 &&
-                    res.headers.location &&
-                    maxRedirects > 0
-                ) {
-                    let redirectParsed: URL;
-                    try {
-                        redirectParsed = new URL(res.headers.location, targetUrl);
-                    } catch {
-                        reject(new Error("Redirect URL dari server tidak valid."));
+                res.on("end", async () => {
+                    const responseBody = Buffer.concat(chunks).toString("utf-8");
+                    const statusCode = res.statusCode || 200;
+
+                    // Handle HTTP redirect (301, 302, 303, 307) — blokir lintas host
+                    if (
+                        statusCode >= 300 &&
+                        statusCode < 400 &&
+                        res.headers.location &&
+                        maxRedirects > 0
+                    ) {
+                        let redirectParsed: URL;
+                        try {
+                            redirectParsed = new URL(res.headers.location, targetUrl);
+                        } catch {
+                            reject(new Error("Redirect URL dari server tidak valid."));
+                            return;
+                        }
+
+                        if (redirectParsed.hostname.toLowerCase() !== hostname) {
+                            reject(new Error("Redirect ke domain eksternal berbeda diblokir demi keamanan."));
+                            return;
+                        }
+
+                        // Carry over Set-Cookie headers hanya untuk host yang sama
+                        let newCookieHeader = headers["Cookie"] || "";
+                        if (res.headers["set-cookie"]) {
+                            const newCookies = res.headers["set-cookie"]
+                                .map((c) => c.split(";")[0])
+                                .join("; ");
+                            newCookieHeader = newCookieHeader
+                                ? `${newCookieHeader}; ${newCookies}`
+                                : newCookies;
+                        }
+
+                        try {
+                            const redirected = await requestUrl(redirectParsed.toString(), {
+                                method: "GET",
+                                headers: {
+                                    ...headers,
+                                    Cookie: newCookieHeader,
+                                },
+                                maxRedirects: maxRedirects - 1,
+                                allowedHostname: hostname,
+                                retriedAia,
+                            });
+                            resolve(redirected);
+                        } catch (err) {
+                            reject(err);
+                        }
                         return;
                     }
 
-                    if (redirectParsed.hostname.toLowerCase() !== hostname) {
-                        reject(new Error("Redirect ke domain eksternal berbeda diblokir demi keamanan."));
-                        return;
-                    }
-
-                    // Carry over Set-Cookie headers hanya untuk host yang sama
-                    let newCookieHeader = headers["Cookie"] || "";
-                    if (res.headers["set-cookie"]) {
-                        const newCookies = res.headers["set-cookie"]
-                            .map((c) => c.split(";")[0])
-                            .join("; ");
-                        newCookieHeader = newCookieHeader
-                            ? `${newCookieHeader}; ${newCookies}`
-                            : newCookies;
-                    }
-
-                    try {
-                        const redirected = await requestUrl(redirectParsed.toString(), {
-                            method: "GET",
-                            headers: {
-                                ...headers,
-                                Cookie: newCookieHeader,
-                            },
-                            maxRedirects: maxRedirects - 1,
-                            allowedHostname: hostname,
-                        });
-                        resolve(redirected);
-                    } catch (err) {
-                        reject(err);
-                    }
-                    return;
-                }
-
-                resolve({
-                    statusCode,
-                    headers: res.headers,
-                    body: responseBody,
+                    resolve({
+                        statusCode,
+                        headers: res.headers,
+                        body: responseBody,
+                    });
                 });
             });
+
+            req.on("error", (err) => reject(err));
+            req.on("timeout", () => {
+                req.destroy();
+                reject(new Error("Koneksi ke Billingnesia mengalami timeout. Coba lagi dalam beberapa saat."));
+            });
+
+            if (body) {
+                req.write(body);
+            }
+            req.end();
         });
 
-        req.on("error", (err) => reject(err));
-        req.on("timeout", () => {
-            req.destroy();
-            reject(new Error("Koneksi ke Billingnesia mengalami timeout. Coba lagi dalam beberapa saat."));
-        });
-
-        if (body) {
-            req.write(body);
+    try {
+        return await executeRequest(cachedCas);
+    } catch (err) {
+        if (isHttps && !retriedAia && isIncompleteChainTlsError(err)) {
+            const extraCas = await resolveAiaIntermediatesForHost(hostname, port);
+            if (extraCas.length > 0) {
+                return await executeRequest(extraCas);
+            }
         }
-        req.end();
-    });
+        throw err;
+    }
 }
 
 /**
@@ -415,11 +432,11 @@ export async function loginToBillingnesia(
         loginRes.statusCode === 401;
 
     if (isFailed) {
-        throw new Error("Gagal login ke Billingnesia: Username atau password tidak valid.");
+        throw new BillingnesiaAuthError("Gagal login ke Billingnesia: Username atau password tidak valid.");
     }
 
     if (!sessionCookie) {
-        throw new Error("Gagal memperoleh cookie sesi dari Billingnesia.");
+        throw new BillingnesiaAuthError("Gagal memperoleh cookie sesi dari Billingnesia.");
     }
 
     return { sessionCookie, body: loginRes.body };

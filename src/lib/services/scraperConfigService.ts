@@ -2,6 +2,12 @@ import http from "node:http";
 import https from "node:https";
 import { getSupabaseAdminClient } from "@/lib/supabase/server";
 import { validateExternalUrl } from "@/lib/security/ssrfGuard";
+import {
+    createStrictHttpsAgent,
+    getCachedIntermediates,
+    isIncompleteChainTlsError,
+    resolveAiaIntermediatesForHost,
+} from "@/lib/security/tlsAgent";
 
 export interface ScraperConfig {
     id?: string;
@@ -135,51 +141,69 @@ export async function testBillingnesiaConnection(baseUrl?: string): Promise<{
 
         const testEndpoint = `${validatedUrl.origin}/login`;
         const isHttps = validatedUrl.protocol === "https:";
-        const caCert = process.env.BILLINGNESIA_CA_CERT;
+        const port = validatedUrl.port ? Number(validatedUrl.port) : isHttps ? 443 : 80;
+        const cachedCas = isHttps ? getCachedIntermediates(validatedUrl.hostname, port) : [];
 
-        const statusCode = await new Promise<number>((resolve, reject) => {
-            const client = isHttps ? https : http;
-            const req = client.request(
-                testEndpoint,
-                {
-                    method: "GET",
-                    timeout: 10000,
-                    ...(isHttps ? { rejectUnauthorized: true, ca: caCert ? [caCert] : undefined } : {}),
-                    headers: {
-                        "User-Agent": "SynerixConnectionChecker/2.0",
-                        Accept: "text/html,application/xhtml+xml",
+        const probeConnection = (extraCas: string[]) =>
+            new Promise<number>((resolve, reject) => {
+                const client = isHttps ? https : http;
+                const req = client.request(
+                    testEndpoint,
+                    {
+                        method: "GET",
+                        timeout: 10000,
+                        agent: isHttps ? createStrictHttpsAgent(extraCas) : undefined,
+                        headers: {
+                            "User-Agent": "SynerixConnectionChecker/2.0",
+                            Accept: "text/html,application/xhtml+xml",
+                        },
                     },
-                },
-                (res) => {
-                    // Tolak redirect ke host berbeda
-                    if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                        const redir = new URL(res.headers.location, testEndpoint);
-                        if (redir.hostname.toLowerCase() !== validatedUrl.hostname.toLowerCase()) {
-                            res.destroy();
-                            reject(new Error("Redirect ke host berbeda diblokir demi keamanan."));
-                            return;
+                    (res) => {
+                        // Tolak redirect ke host berbeda
+                        if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+                            const redir = new URL(res.headers.location, testEndpoint);
+                            if (redir.hostname.toLowerCase() !== validatedUrl.hostname.toLowerCase()) {
+                                res.destroy();
+                                reject(new Error("Redirect ke host berbeda diblokir demi keamanan."));
+                                return;
+                            }
                         }
-                    }
 
-                    // Batasi pembacaan body hanya sampai 256KB saat test koneksi
-                    let received = 0;
-                    res.on("data", (chunk: Buffer) => {
-                        received += chunk.length;
-                        if (received > 256 * 1024) {
-                            res.destroy();
-                        }
-                    });
-                    res.on("end", () => resolve(res.statusCode || 200));
-                    res.on("close", () => resolve(res.statusCode || 200));
-                }
-            );
-            req.on("timeout", () => {
-                req.destroy();
-                reject(new Error("Koneksi timeout (>10 detik)."));
+                        // Batasi pembacaan body hanya sampai 256KB saat test koneksi
+                        let received = 0;
+                        res.on("data", (chunk: Buffer) => {
+                            received += chunk.length;
+                            if (received > 256 * 1024) {
+                                res.destroy();
+                            }
+                        });
+                        res.on("end", () => resolve(res.statusCode || 200));
+                        res.on("close", () => resolve(res.statusCode || 200));
+                    }
+                );
+                req.on("timeout", () => {
+                    req.destroy();
+                    reject(new Error("Koneksi timeout (>10 detik)."));
+                });
+                req.on("error", (err) => reject(err));
+                req.end();
             });
-            req.on("error", (err) => reject(err));
-            req.end();
-        });
+
+        let statusCode: number;
+        try {
+            statusCode = await probeConnection(cachedCas);
+        } catch (err) {
+            if (isHttps && isIncompleteChainTlsError(err)) {
+                const extraCas = await resolveAiaIntermediatesForHost(validatedUrl.hostname, port);
+                if (extraCas.length > 0) {
+                    statusCode = await probeConnection(extraCas);
+                } else {
+                    throw err;
+                }
+            } else {
+                throw err;
+            }
+        }
 
         const latency = Date.now() - startTime;
         const reachable = statusCode < 500;
